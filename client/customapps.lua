@@ -10,9 +10,10 @@ local job = require 'bridge.client.job'
 ---@type table Callable check (shared.callable): app hooks arrive as function references.
 local callable = require 'shared.callable'
 
----@type table<string, {def: table, resource: string, jobs: table?, requires: table?, onOpen: function?, onClose: function?, onDelete: function?}>
+---@type table<string, {def: table, resource: string, jobs: table?, requires: table?, uninstallOnJobLoss: boolean, jobAllowed: boolean?, onOpen: function?, onClose: function?, onDelete: function?}>
 ---Registered third-party apps keyed by identifier. onOpen also covers lb-phone's onUse alias, and
----`jobs`/`requires` are the two gates that never reach the def - see the note in add().
+---`jobs`/`requires` are the two gates that never reach the def - see the note in add(). jobAllowed is
+---the loaded character's last verdict on `jobs` (nil while none is loaded), for uninstallOnJobLoss.
 local registry = {}
 
 ---@type string[] Identifiers in registration order, so the pushed list is stable.
@@ -263,6 +264,26 @@ local function jobAllows(entry)
     return false
 end
 
+---The loaded character's verdict on an entry's job gate: true or false, or nil while no character is
+---loaded (before the first one and after a logout), when the job is unknown rather than lost.
+---@return boolean|nil
+local function jobVerdict(entry)
+    if job.name() == nil then return nil end
+    return jobAllows(entry)
+end
+
+---Tells the UI to uninstall an app that opted into uninstallOnJobLoss and that the loaded character's
+---job now bars. `was` is the verdict before: an app already known to be barred is not sent again, and
+---an unknown one is, so a character who lost the job while offline loses the app when they load in.
+---@param id string
+---@param entry table registry entry, its jobAllowed already updated
+---@param was boolean|nil the verdict before this change
+local function uninstallIfBarred(id, entry, was)
+    if entry.uninstallOnJobLoss and entry.jobAllowed == false and was ~= false then
+        SendNUIMessage({ action = 'customApps:uninstall', data = { id = id } })
+    end
+end
+
 ---@type table<string, boolean> Identifier -> the server's last verdict on its `requires` gate. Only
 ---the server can answer what an item or a framework metadata key says, so this caches its reply
 ---between refreshes. An identifier with no entry has not been answered for yet.
@@ -406,13 +427,16 @@ function M.add(data, resource)
         -- Kept raw: server.gates is the only thing that reads a spec, and it sanitises what it is
         -- given. Two readers would be two chances to disagree about what a gate means.
         requires = type(data.requires) == 'table' and data.requires or nil,
+        uninstallOnJobLoss = data.uninstallOnJobLoss == true,
         onOpen   = callable.is(onOpen) and onOpen or nil,
         onClose  = callable.is(data.onClose) and data.onClose or nil,
         onDelete = callable.is(data.onDelete) and data.onDelete or nil,
     }
+    entry.jobAllowed = jobVerdict(entry)
     registry[identifier] = entry
     addOrder(identifier)
     pushSet()
+    uninstallIfBarred(identifier, entry, nil)
     -- Deferred: add() answers an export call, and refreshGates awaits the server. Registering an app
     -- must not block the calling resource on a round trip.
     if entry.requires then CreateThread(M.refreshGates) end
@@ -543,6 +567,11 @@ end)
 
 ---Job-gated apps appear and disappear with the player's job, so every change re-pushes the list.
 job.onChange(function()
+    for id, entry in pairs(registry) do
+        local was = entry.jobAllowed
+        entry.jobAllowed = jobVerdict(entry)
+        uninstallIfBarred(id, entry, was)
+    end
     pushSet()
     -- A `requires` may name jobs too, and only the server evaluates those, so the cached verdicts
     -- are stale the moment the job moves.
