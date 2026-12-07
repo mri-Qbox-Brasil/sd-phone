@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check } from 'lucide-react';
 
-import { t } from '@/i18n';
+import { t, usesMetricUnits } from '@/i18n';
 import { formatMediumDate } from '@/lib/time';
 import { useIosPush } from '@/hooks/useIosPush';
 import { SUPPORTED_LOCALES, useLocaleStore } from '@/stores/localeStore';
@@ -17,6 +17,8 @@ export function LanguageRegionPage({ onBack }: { onBack: () => void }) {
     const tempUnit = useWidgetData(s => s.weather?.temperature?.unit);
 
     const current = SUPPORTED_LOCALES.find(o => o.code === locale)?.name ?? 'English';
+    const isBrazilianPortuguese = locale.toLowerCase() === 'pt-br';
+    const metric = usesMetricUnits(locale);
 
     const subNode = picking ? (
         <LanguagePickerPage
@@ -30,7 +32,12 @@ export function LanguageRegionPage({ onBack }: { onBack: () => void }) {
         <SubPage title={t('settings.languageRegion', 'Language & Region')} onBack={onBack} sub={subNode}>
             <ListGroup>
                 <ListRow label={t('settings.language', 'Language')} value={current} onPress={() => setPicking(true)} divider />
-                <ListRow label={t('settings.region', 'Region')}   value={t('settings.regionUnitedStates', 'United States')} />
+                <ListRow
+                    label={t('settings.region', 'Region')}
+                    value={isBrazilianPortuguese
+                        ? t('settings.regionBrazil', 'Brazil')
+                        : t('settings.regionUnitedStates', 'United States')}
+                />
             </ListGroup>
 
             <ListGroup header={t('settings.regionFormats', 'Region formats')}>
@@ -45,7 +52,12 @@ export function LanguageRegionPage({ onBack }: { onBack: () => void }) {
 
             <ListGroup header={t('settings.numberFormats', 'Number formats')}>
                 <ListRow label={t('settings.number', 'Number')}   value={t('settings.numberSample', '1,234.56')} chevron={false} divider />
-                <ListRow label={t('settings.currency', 'Currency')} value="USD ($)"           chevron={false} divider />
+                <ListRow
+                    label={t('settings.currency', 'Currency')}
+                    value="USD ($)"
+                    chevron={false}
+                    divider
+                />
                 <ListRow label={t('settings.date', 'Date')}     value={formatMediumDate(new Date())} chevron={false} divider />
                 <ListRow label={t('settings.time', 'Time')}     value={t('settings.timeSample', '8:22 PM')} chevron={false} />
             </ListGroup>
