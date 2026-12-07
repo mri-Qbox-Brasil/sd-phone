@@ -1,11 +1,12 @@
 import { useMemo } from 'react';
 
 import type { WidgetAlign, WidgetSize } from '@/apps/appstore/appsApi';
-import { PROFILES, backgroundFor, buildForecast, formatHour, getWeatherLabel, isDaytime } from '@/apps/weather/data';
+import { PROFILES, backgroundFor, buildForecast, convertTemperature, formatHour, getWeatherLabel, isDaytime } from '@/apps/weather/data';
 import type { DayForecast, WeatherCode } from '@/apps/weather/data';
 import { WeatherIcon } from '@/apps/weather/WeatherIcon';
-import { t } from '@/i18n';
+import { t, usesMetricUnits } from '@/i18n';
 import { useWidgetData } from '@/stores/widgetDataStore';
+import { useLocaleStore } from '@/stores/localeStore';
 import { WidgetTile, alignClasses } from './WidgetTile';
 
 const CODES = new Set(['EXTRASUNNY', 'CLEAR', 'CLOUDS', 'OVERCAST', 'RAIN', 'THUNDER', 'CLEARING', 'SMOG', 'FOGGY', 'SNOW', 'BLIZZARD', 'SNOWLIGHT', 'XMAS', 'HALLOWEEN', 'NEUTRAL']);
@@ -35,6 +36,8 @@ export function WeatherWidget({ size, width, height, align = 'left' }: {
 }) {
     const al = alignClasses(align);
     const payload = useWidgetData(s => s.weather);
+    const locale = useLocaleStore(s => s.locale);
+    const metric = usesMetricUnits(locale);
 
     const city = useMemo(() => {
         const cur = asCode(payload?.current);
@@ -93,7 +96,7 @@ export function WeatherWidget({ size, width, height, align = 'left' }: {
                 </div>
                 <div className={`flex flex-col ${al}`}>
                     <div className="truncate text-[12px] font-medium leading-tight opacity-90">{label}</div>
-                    <div className="text-[11px] tabular-nums opacity-70">{`H:${today.high}°  L:${today.low}°`}</div>
+                    <div className="text-[11px] tabular-nums opacity-70">{`H:${convertTemperature(today.high, metric)}°  L:${convertTemperature(today.low, metric)}°`}</div>
                 </div>
             </div>,
         );
@@ -114,7 +117,7 @@ export function WeatherWidget({ size, width, height, align = 'left' }: {
                         {label}
                     </div>
                     <div className="tabular-nums opacity-70" style={{ fontSize: big ? 13 : 11 }}>
-                        {`H:${today.high}°  L:${today.low}°`}
+                        {`H:${convertTemperature(today.high, metric)}°  L:${convertTemperature(today.low, metric)}°`}
                     </div>
                 </div>
                 <WeatherIcon
@@ -135,9 +138,9 @@ export function WeatherWidget({ size, width, height, align = 'left' }: {
                             <div key={i} className="flex items-center gap-2.5">
                                 <span className="w-[42px] shrink-0 truncate text-[13px] font-medium opacity-90">{d.label}</span>
                                 <WeatherIcon code={d.code} className="h-[18px] w-[18px] shrink-0 opacity-95" />
-                                <span className="w-[30px] shrink-0 text-end text-[13px] tabular-nums opacity-70">{d.low}&deg;</span>
+                                <span className="w-[30px] shrink-0 text-end text-[13px] tabular-nums opacity-70">{convertTemperature(d.low, metric)}&deg;</span>
                                 <TempBar day={d} min={min} max={max} />
-                                <span className="w-[30px] shrink-0 text-end text-[13px] font-medium tabular-nums">{d.high}&deg;</span>
+                                <span className="w-[30px] shrink-0 text-end text-[13px] font-medium tabular-nums">{convertTemperature(d.high, metric)}&deg;</span>
                             </div>
                         ))}
                     </div>

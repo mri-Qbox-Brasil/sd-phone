@@ -11,13 +11,17 @@ local boot    = require 'server.boot'
 local config  = require 'configs.config'
 ---@type table Shared ICE provisioning (server.voice.ice): whether any TURN relay is configured.
 local ice     = require 'server.voice.ice'
+---@type table Cloudflare TURN usage cap (server.voice.turncap): its boot warning.
+local turncap = require 'server.voice.turncap'
 
--- Without a TURN relay the picture never crosses two home networks, and it reads as a bug rather
--- than a setup gap: call connects, self-view works, the peer's pane stays black.
+-- TURN is optional: video calls connect directly over STUN whenever both players' networks allow it.
+-- The relay only carries the pairs that cannot (carrier-grade NAT, hotspots, strict networks), and
+-- without it those calls read as a bug rather than a setup gap: call connects, self-view works, the
+-- peer's pane stays black. Hence a reminder, not an error.
 local hasTurn = ice.cloudflareConfigured() or GetConvar('sd_phone_turn_url', '') ~= ''
 if config.Phone.WarnAboutTurn ~= false and not hasTurn then
-    boot.warn('^3[sd-phone]^0 no TURN relay set: video calls only connect between players on the same network.')
-    boot.warn('^3[sd-phone]^0 set sd_cf_turn_token_id + sd_cf_turn_api_token (free, see the docs), or WarnAboutTurn = false in configs/phone.lua.')
+    boot.warn('^3[sd-phone]^0 no TURN relay set (optional): video calls connect directly for most players, but players on strict networks (carrier-grade NAT, hotspots) will see a black picture.')
+    boot.warn('^3[sd-phone]^0 to cover them, set sd_cf_turn_token_id + sd_cf_turn_api_token (free tier, see the docs), or set WarnAboutTurn = false in configs/phone.lua to hide this.')
 end
 
 -- A fixed username and password is handed to every player's browser, where it can be copied and
@@ -25,6 +29,11 @@ end
 if ice.fixedRelayShared() then
     boot.warn('^3[sd-phone]^0 sd_phone_turn_username/credential is one TURN login shared by every player and can be copied out of the game. Use sd_phone_turn_secret (coturn static-auth-secret) instead.')
 end
+
+-- Cloudflare has no hard cap of its own, so a relay with nothing reading its usage can bill past
+-- the free allowance.
+local capWarning = turncap.bootWarning(ice.cloudflareConfigured())
+if capWarning then boot.warn(capWarning) end
 
 -- Authoritative call callbacks: thin delegates into server.calls.actions.
 lib.callback.register('sd-phone:server:call:dial', function(src, payload) return actions.dial(src, payload) end)

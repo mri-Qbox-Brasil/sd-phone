@@ -12,13 +12,22 @@ RegisterNetEvent('sd-phone:client:airshare:request', function(data)
 
     local ok, open = pcall(function() return exports['sd-phone']:isOpen() end)
     if ok and not open then
-        local kind = (data and data.kind == 'voice') and 'voice memo' or 'contact'
+        -- (an image another resource shares names itself: "12 Grove St - floor plan")
+        local what = (data and data.kind == 'image' and type(data.title) == 'string' and data.title)
+            or ('a %s'):format((data and data.kind == 'voice') and 'voice memo' or (data and data.kind == 'image') and 'photo' or 'contact')
         SendNUIMessage({ action = 'sd-phone:notification', data = {
             app   = 'phone',
             title = 'AirShare',
-            body  = ('%s wants to share a %s. Open your phone to respond.'):format((data and data.fromName) or 'Someone', kind),
+            body  = ('%s wants to share %s. Open your phone to respond.'):format((data and data.fromName) or 'Someone', what),
         } })
     end
+end)
+
+---Server push: a pending AirShare ended without this player's answer (it expired, or its sender
+---left); takes its accept/decline popup off the phone.
+---@param id string request id from server/share/core.lua
+RegisterNetEvent('sd-phone:client:airshare:closed', function(id)
+    SendNUIMessage({ action = 'sd-phone:airshare:closed', data = { id = id } })
 end)
 
 ---Accept or decline a pending AirShare. Thin forward into server/share.
