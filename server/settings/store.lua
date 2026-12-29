@@ -23,21 +23,6 @@ end
 ---@type fun(): string Random number candidate at config.Phone.Number.Length (server.util).
 local genNumber = util.randomNumber
 
----Returns a varchar column's declared character cap, or nil when the column is missing or not
----length-bounded (information_schema probe).
----@param tbl string table name
----@param name string column name
----@return number|nil length
-local function columnLength(tbl, name)
-    local row = MySQL.single.await([[
-        SELECT CHARACTER_MAXIMUM_LENGTH AS n FROM information_schema.columns
-        WHERE table_schema = DATABASE()
-          AND table_name = ?
-          AND column_name = ?
-    ]], { tbl, name })
-    return row and tonumber(row.n) or nil
-end
-
 ---Clamps a tone id to a lowercase slug capped at 64 chars; nil for empty/invalid input.
 ---@param id any client-supplied tone id
 ---@return string|nil clean lowercase [a-z0-9_-] slug, nil if unusable
@@ -517,18 +502,45 @@ function store.getPhoneNumber(citizenid)
     return row and row.phone_number or nil
 end
 
----Finds the citizen who owns a given phone number, comparing raw digits on both sides; input
----with no digits returns nil. Read-only.
----@param number string phone number in any formatting
----@return string|nil citizenid owner, nil if unowned
-function store.getCitizenByNumber(number)
-    local digits = (tostring(number or ''):gsub('%D', ''))
-    if digits == '' then return nil end
+---The citizen holding exactly these digits, or nil. Read-only.
+---@param digits string bare digits
+---@return string|nil citizenid
+local function holderOf(digits)
     local row = MySQL.single.await(
         'SELECT citizenid FROM phone_settings WHERE phone_number = ? LIMIT 1',
         { digits }
     )
     return row and row.citizenid or nil
+end
+
+---Resolves a dialed number to the stored number it names and that number's owner. The digits as
+---dialed win when someone holds them. Otherwise a display format's own digits (the trunk 0 of
+---'0X XX XX XX XX', the 44 of '+44 XXXX XXXXXX') are taken back off and tried, because players
+---dial a number the way the phone shows it and those digits were never stored. The extra queries
+---only run on a miss that fits such a format. Read-only.
+---@param number string|number phone number in any formatting
+---@return string digits the stored number, or the dialed digits when nobody holds it
+---@return string|nil citizenid owner, nil if unowned
+function store.resolveNumber(number)
+    local digits = (tostring(number or ''):gsub('%D', ''))
+    if digits == '' then return digits, nil end
+    local cid = holderOf(digits)
+    if cid then return digits, cid end
+    for _, bare in ipairs(util.numbersWithoutFormatDigits(digits)) do
+        cid = holderOf(bare)
+        if cid then return bare, cid end
+    end
+    return digits, nil
+end
+
+---Finds the citizen who owns a given phone number, comparing raw digits on both sides and
+---accepting the number the way it is displayed (store.resolveNumber); input with no digits
+---returns nil. Read-only.
+---@param number string|number phone number in any formatting
+---@return string|nil citizenid owner, nil if unowned
+function store.getCitizenByNumber(number)
+    local _, cid = store.resolveNumber(number)
+    return cid
 end
 
 ---Returns true if any character already owns this number, compared digit-to-digit. Read-only.
@@ -1746,9 +1758,14 @@ end
 ---@type table<string, boolean> Chassis ids that exist in the UI bundle; mirrors SHELLS in
 ---web/src/shell/shells.ts. A config naming anything else is ignored rather than trusted.
 local SHELL_IDS = {
-    ios = true, android = true, edge = true, classic = true, compact = true,
+    ios = true, slate = true, android = true, edge = true, classic = true, compact = true,
     droplet = true, dual = true, rugged = true, gaming = true, waterfall = true,
 }
+
+---@type string What is stored, and sent to the UI, for "the shell of the phone I hold": the UI draws
+---the classic phone as `ios` and the Slate one as `slate`, and falls back itself when the config
+---does not allow the one it wants.
+local SHELL_MATCH <const> = 'match'
 
 ---@type string Shell used when nothing valid is stored and the config forces nothing.
 local SHELL_DEFAULT = 'ios'
@@ -1771,7 +1788,9 @@ local function allowedShells()
 end
 
 ---Resolves what a stored choice actually renders as. Forced wins over the player's pick without
----overwriting it, so clearing Forced hands their own shell back instead of resetting it.
+---overwriting it, so clearing Forced hands their own shell back instead of resetting it. A player
+---who never picked, or picked "match my phone", follows the phone they hold (configs/shells.lua
+---FollowPhone).
 ---@param stored any the player's stored shell, if any
 ---@return string shell, boolean allowChoice
 local function resolveShell(stored)
@@ -1779,6 +1798,9 @@ local function resolveShell(stored)
     local forced  = SHELL_IDS[SHELL_CFG.Forced] and SHELL_CFG.Forced or nil
     local choose  = SHELL_CFG.AllowPlayerChoice ~= false and forced == nil
     if forced then return forced, false end
+    if choose and SHELL_CFG.FollowPhone ~= false and (stored == nil or stored == '' or stored == SHELL_MATCH) then
+        return SHELL_MATCH, choose
+    end
     for i = 1, #allowed do
         if allowed[i] == stored then return stored, choose end
     end
@@ -1788,12 +1810,15 @@ end
 ---Persists the caller's chassis choice. Stored even when the config currently forces a shell, so
 ---the pick survives an operator turning Forced on and off again.
 ---@param citizenid string framework per-character id
----@param shell string a key of SHELL_IDS
+---@param shell string a key of SHELL_IDS, or SHELL_MATCH
 function store.setShell(citizenid, shell, device)
     device = device or 'phone'
     if not citizenid or citizenid == '' then return end
-    if not SHELL_IDS[shell] then return end
-    if not lib.table.contains(allowedShells(), shell) then return end
+    if shell == SHELL_MATCH then
+        if SHELL_CFG.FollowPhone == false then return end
+    elseif not SHELL_IDS[shell] or not lib.table.contains(allowedShells(), shell) then
+        return
+    end
     MySQL.update.await([[
         INSERT INTO phone_settings (citizenid, device, shell) VALUES (?, ?, ?)
         ON DUPLICATE KEY UPDATE shell = VALUES(shell)

@@ -23,6 +23,8 @@ local voice    = require 'bridge.server.voice'
 ---@type table Shared ICE provisioning (server.voice.ice): the STUN + Cloudflare TURN set every
 ---WebRTC feature uses, so one credential pair serves calls, the voice mesh, Live and bodycams.
 local ice      = require 'server.voice.ice'
+---@type table Voicemail offers (server.voicemail.offers): each unanswered call opens one message.
+local voicemailOffers = require 'server.voicemail.offers'
 
 ---@type table Actions module; the table returned at end of file.
 local actions = {}
@@ -495,6 +497,7 @@ local function endCall(channel, reason, endedBy)
         and s.callee.number ~= ''
         and { number = s.callee.number, name = contactNameFor(s.caller.cid, s.callee.number) }
         or nil
+    if mailbox then voicemailOffers.record(s.caller.cid, s.callee.number) end
 
     TriggerClientEvent('sd-phone:client:call:ended', s.caller.src, { channel = channel, reason = reason, voicemail = mailbox })
     TriggerClientEvent('sd-phone:client:call:ended', s.callee.src, { channel = channel, reason = reason })
@@ -508,6 +511,48 @@ local function endCall(channel, reason, endedBy)
 end
 
 actions.endCall = endCall
+
+---@type integer|false Milliseconds a ring nobody acts on lasts before the server ends it as
+---unanswered (Phone.RingTimeout, in seconds), false to ring until someone acts.
+local RING_TIMEOUT = (function()
+    local n = (config.Phone or {}).RingTimeout
+    if n == false then return false end
+    n = tonumber(n) or 45
+    return n > 0 and math.floor(n * 1000) or false
+end)()
+
+---Ends a 1:1 ring nobody answered, declined or hung up. The timer holds the session itself, so a
+---channel that was answered or ended in the meantime is left alone.
+---@param s table ringing session from `sessions`
+local function expireSession(s)
+    if not RING_TIMEOUT then return end
+    SetTimeout(RING_TIMEOUT, function()
+        if sessions[s.channel] == s and s.state == 'ringing' then endCall(s.channel, 'no-answer') end
+    end)
+end
+
+---Ends a group ring nobody picked up: every remaining target stops ringing and the caller is told.
+---@param ring table ring from `groupRings`
+local function expireGroupRing(ring)
+    if not RING_TIMEOUT then return end
+    SetTimeout(RING_TIMEOUT, function()
+        if groupRings[ring.channel] ~= ring then return end
+        groupRings[ring.channel] = nil
+        for tsrc in pairs(ring.targets) do
+            TriggerClientEvent('sd-phone:client:call:ended', tsrc, { channel = ring.channel, reason = 'no-answer' })
+        end
+        TriggerClientEvent('sd-phone:client:call:ended', ring.caller.src, { channel = ring.channel, reason = 'no-answer' })
+        logCall(ring.caller.cid, ring.display.number ~= '' and ring.display.number or ring.display.name,
+                ring.display.name, 'outgoing', 0)
+
+        -- Server-local lifecycle event: the group ring ended unanswered.
+        local call = eventRing(ring)
+        call.answered = false
+        call.duration = 0
+        call.reason   = 'no-answer'
+        TriggerEvent('sd-phone:server:call:ended', call)
+    end)
+end
 
 ---@type number|false Seconds a live call tolerates a signal too weak to hold it, false to never drop.
 local DROP_AFTER = (function()
@@ -631,7 +676,9 @@ function actions.dial(source, payload)
     local lineJob  = services.jobForCallNumber(dialed)
     if lineJob then return services.callCompany(source, { job = lineJob }) end
 
-    local targetCid = settings.getCitizenByNumber(dialed)
+    local targetCid
+    dialed, targetCid = settings.resolveNumber(dialed)
+    if digits(myNumber) == dialed then return fail('calls.canTCallYourself', 'You can\'t call yourself') end
     if not targetCid then
         -- Not a player number: a payphone booth rings physically instead.
         local pcfg = config.Payphone
@@ -677,6 +724,7 @@ function actions.dial(source, payload)
     local function unavailable(key, message)
         local res = fail(key, message)
         res.data = { voicemail = { number = dialed, name = contactNameFor(cid, dialed) } }
+        voicemailOffers.record(cid, dialed)
         return res
     end
 
@@ -726,6 +774,7 @@ function actions.dial(source, payload)
 
     -- Server-local lifecycle event: a 1:1 call started ringing.
     TriggerEvent('sd-phone:server:call:started', eventCall(sessions[channel]))
+    expireSession(sessions[channel])
 
     return ok({ channel = channel })
 end
@@ -771,6 +820,22 @@ end
 
 actions.pushRoster = pushRoster
 
+---Withdraws a conference invite nobody answered, leaving the call it was for untouched.
+---@param s table session from `sessions`
+---@param invite table the `s.pending` entry the timer was started for
+local function expireInvite(s, invite)
+    if not RING_TIMEOUT then return end
+    SetTimeout(RING_TIMEOUT, function()
+        if sessions[s.channel] ~= s or s.pending ~= invite then return end
+        s.pending = nil
+        TriggerClientEvent('sd-phone:client:call:ended', invite.src, { channel = s.channel, reason = 'no-answer' })
+        local shownCaller = callerShownTo(s)
+        logCall(invite.cid, shownCaller.number, shownCaller.name, 'missed', 0)
+        badges.pushApp(invite.src, 'phone')
+        pushRoster(s)
+    end)
+end
+
 ---@type integer Most parties one conference may hold, the two original legs included. Three is
 ---what the phone's UI is built to name and what a voice channel stays intelligible at.
 local MAX_CONFERENCE <const> = 3
@@ -803,6 +868,8 @@ function actions.addCall(source, payload)
 
     local myNumber = digits(settings.ensurePhoneNumber(cid) or '')
     if myNumber == '' then return fail('calls.noServiceInstallSimCard', 'No service. Install a SIM card to place calls.') end
+    local targetCid
+    dialed, targetCid = settings.resolveNumber(dialed)
     if myNumber == dialed then return fail('calls.canTAddYourself', 'You can\'t add yourself') end
 
     -- Anyone already on this call, dialed by their own number, is the commonest mis-add and
@@ -811,7 +878,6 @@ function actions.addCall(source, payload)
         if p.number ~= '' and p.number == dialed then return fail('calls.theyAlreadyCall', 'They are already on this call') end
     end
 
-    local targetCid = settings.getCitizenByNumber(dialed)
     if not targetCid then return fail('calls.numberNotService', 'Number not in service') end
 
     local targetSrc = player.getAnySourceByIdentifier(targetCid)
@@ -837,6 +903,7 @@ function actions.addCall(source, payload)
         number  = myNumber,
     })
     pushRoster(s)
+    expireInvite(s, s.pending)
 
     return ok({ channel = channel })
 end
@@ -863,7 +930,8 @@ function actions.dialPayphone(source, payload)
     local callerName   = tostring(payload.callerName or 'Payphone'):sub(1, 32)
     if callerNumber ~= '' and callerNumber == dialed then return fail('calls.canTCallPayphone', "You can't call this payphone") end
 
-    local targetCid = settings.getCitizenByNumber(dialed)
+    local targetCid
+    dialed, targetCid = settings.resolveNumber(dialed)
     if not targetCid then return fail('calls.numberNotService', 'Number not in service') end
 
     local targetSrc = player.getAnySourceByIdentifier(targetCid)
@@ -895,6 +963,7 @@ function actions.dialPayphone(source, payload)
     })
 
     TriggerEvent('sd-phone:server:call:started', eventCall(sessions[channel]))
+    expireSession(sessions[channel])
 
     return ok({ channel = channel })
 end
@@ -929,7 +998,11 @@ function actions.answerBoothRing(source, channel)
     setVoice(source, ring.channel)
     TriggerClientEvent('sd-phone:client:call:connected', ring.caller.src, { channel = ring.channel })
 
-    TriggerEvent('sd-phone:server:call:started', eventCall(sessions[ring.channel]))
+    -- Server-local lifecycle event: the booth was picked up. The session is born active, so this
+    -- is `answered` and never `started`, which would publish the answerer as ringing.
+    local call = eventCall(sessions[ring.channel])
+    call.startedAt = sessions[ring.channel].startedAt
+    TriggerEvent('sd-phone:server:call:answered', call)
 
     return ok({ channel = ring.channel, number = ring.boothNumber, callerName = ring.caller.name })
 end
@@ -988,6 +1061,7 @@ function actions.callGroup(source, targets, displayName, displayNumber)
 
     -- Server-local lifecycle event: a company/group ring started.
     TriggerEvent('sd-phone:server:call:started', eventRing(groupRings[channel]))
+    expireGroupRing(groupRings[channel])
 
     return ok({ channel = channel })
 end
@@ -1486,8 +1560,10 @@ function actions.iceConfig(src)
     return { iceServers = servers }
 end
 
----Ends whatever call a dropped player was in: a live session tears down as 'disconnected', a
----dropping ring caller cancels the whole ring, and a dropping ringer is removed.
+---Ends whatever call a player was in when they disconnect or log their character out: a live
+---session tears down as 'disconnected', a leaving ring caller cancels the whole ring, and a leaving
+---ringer is removed. After a character logout the player is still connected, so their own phone and
+---state bags are told too.
 ---@param src number
 function actions.onDrop(src)
     devFake[src] = nil
@@ -1498,6 +1574,7 @@ function actions.onDrop(src)
         -- the call they joined carries on between the two originals.
         if s.pending and s.pending.src == src then
             s.pending = nil
+            TriggerClientEvent('sd-phone:client:call:ended', src, { channel = channel, reason = 'disconnected' })
             pushRoster(s)
             return
         end
@@ -1525,6 +1602,8 @@ function actions.onDrop(src)
         TriggerEvent('sd-phone:server:call:ended', call)
     else
         ring.targets[src] = nil
+        statebags.dropRinger(rchannel, src)
+        TriggerClientEvent('sd-phone:client:call:ended', src, { channel = rchannel, reason = 'disconnected' })
         if next(ring.targets) == nil then
             groupRings[rchannel] = nil
             TriggerClientEvent('sd-phone:client:call:ended', ring.caller.src, { channel = rchannel, reason = 'unavailable' })

@@ -11,8 +11,6 @@ local actions  = require 'server.voicememos.actions'
 ---@type table Fivemanage uploader (server.photos.uploader): server-side media push, shared
 ---with Photos; the API key never leaves the server.
 local uploader = require 'server.photos.uploader'
----@type table Player bridge (bridge.server.player): citizenid for the shared upload budget.
-local player   = require 'bridge.server.player'
 ---@type table Shared media-upload budget (server.photos.mediaLimit): cooldown + rolling byte cap.
 local mediaLimit = require 'server.photos.mediaLimit'
 ---@type table Presigned upload slots (server.photos.presign): mint + claim for the direct path.
@@ -114,6 +112,7 @@ util.onCleanup(function(src) pendingDirect[src] = nil end)
 ---The sentence a player sees when the upload budget or pacing refuses them.
 ---@param why string|nil 'cooldown'|'busy'|'identity'|'budget'|'server'
 ---@return string message
+---@return string messageKey i18n key for the message
 local function refusal(why)
     if why == 'cooldown' then return 'Slow down a moment', 'voicememos.uploadSlowDown' end
     if why == 'busy' then return 'Upload already in progress', 'voicememos.uploadBusy' end

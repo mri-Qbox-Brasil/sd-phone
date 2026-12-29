@@ -6,12 +6,15 @@ local player = require 'bridge.server.player'
 local util   = require 'server.util'
 ---@type table Node crypto helper (server.crypto): HMAC for coturn's time-limited credentials.
 local crypto = require 'server.crypto'
+---@type table Cloudflare TURN usage cap (server.voice.turncap): whether relaying is allowed right now.
+local turncap = require 'server.voice.turncap'
 
----@type table Voice config (configs/voice.lua): STUN list + TURN provisioning.
-local CFG  = config.Voice or {}
+---@type table Phone config (configs/phone.lua): the STUN list and TURN provisioning (Turn).
+local CFG  = config.Phone or {}
 ---@type table Public STUN server URLs, always offered to every peer connection.
 local STUN = CFG.StunServers or { 'stun:stun.l.google.com:19302' }
----@type table TURN provisioning config (CFG.Turn): Provider + TtlSeconds.
+---@type table TURN provisioning config (CFG.Turn): Provider + TtlSeconds. No Provider means
+---Cloudflare, the shipped default, so a config without a Turn block still relays once keys are set.
 local TURN = CFG.Turn or {}
 
 ---@type table ICE module; the table returned at end of file.
@@ -34,9 +37,14 @@ local ICE_FAILURE_TTL <const> = 60
 ---Clients refresh their copy well inside this, so a call never starts on a credential about to die.
 local REFRESH_LEAD_MAX_S <const> = 3600
 
----@type integer Lifetime of a Cloudflare credential, in seconds. It has to outlast the longest call:
----Cloudflare does not say whether an allocation survives its credential expiring.
+---@type integer Lifetime of a TURN credential, in seconds (Turn.TtlSeconds), as coturn logins use it.
 local TTL = math.max(600, math.floor(tonumber(TURN.TtlSeconds) or 86400))
+
+---@type integer Lifetime of a Cloudflare credential, in seconds: TTL, held to two hours while the
+---usage cap is on (server.voice.turncap). A relayed connection does not survive its credential
+---expiring, so this has to outlast the longest call; every credential is handed out with at least
+---REFRESH_LEAD_MAX_S (or half of this) left.
+local CF_TTL = turncap.credentialTtl(TTL)
 
 ---@alias IceIssued { entries: table, refreshAt: integer, usernames: { name: string, expires: integer }[] }
 
@@ -94,7 +102,7 @@ local function fetchCloudflareTurn()
             p:resolve(entries and entries[1] and entries or nil)
         end,
         'POST',
-        json.encode({ ttl = TTL }),
+        json.encode({ ttl = CF_TTL }),
         {
             ['Authorization'] = 'Bearer ' .. apiToken,
             ['Content-Type']  = 'application/json',
@@ -165,19 +173,19 @@ local function appendCloudflare(src, servers)
                 for _, u in ipairs(previous) do
                     if u.expires > mintedAt then keep[#keep + 1] = u end
                 end
-                for _, u in ipairs(usernamesOf(entries, mintedAt + TTL)) do keep[#keep + 1] = u end
+                for _, u in ipairs(usernamesOf(entries, mintedAt + CF_TTL)) do keep[#keep + 1] = u end
                 issued[src] = {
                     entries   = entries,
-                    refreshAt = mintedAt + TTL - math.min(REFRESH_LEAD_MAX_S, TTL // 2),
+                    refreshAt = mintedAt + CF_TTL - math.min(REFRESH_LEAD_MAX_S, CF_TTL // 2),
                     usernames = keep,
                 }
             else
                 issued[src] = { entries = {}, refreshAt = mintedAt + ICE_FAILURE_TTL, usernames = previous }
             end
 
-            -- The player left while Cloudflare answered: the cleanup already ran against an older
-            -- entry, so what was just minted would otherwise outlive them.
-            if not GetPlayerName(src) then
+            -- The player left, or the usage cap tripped, while Cloudflare answered: the cleanup
+            -- already ran against an older entry, so what was just minted would otherwise outlive it.
+            if not GetPlayerName(src) or not turncap.allowed() then
                 local gone = issued[src]
                 issued[src] = nil
                 if gone then revokeCloudflare(gone.usernames) end
@@ -193,8 +201,8 @@ local function appendCloudflare(src, servers)
 end
 
 ---ICE servers for one player's WebRTC features (video calls, the nearby-voice mesh): STUN always,
----and their own Cloudflare TURN credential when provisioning is configured and they have a
----character loaded. Nobody else's credential is ever returned.
+---and their own Cloudflare TURN credential when provisioning is configured, they have a character
+---loaded, and the usage cap allows relaying. Nobody else's credential is ever returned.
 ---@param src number|nil the player the list is for; without one only STUN is returned
 ---@return table servers iceServers array for RTCPeerConnection
 function ice.servers(src)
@@ -202,8 +210,18 @@ function ice.servers(src)
     src = tonumber(src)
     if not src or not ice.cloudflareConfigured() then return servers end
     if not player.getRealIdentifier(src) then return servers end
+    if not turncap.allowed() then return servers end
     appendCloudflare(src, servers)
     return servers
+end
+
+---Revokes every Cloudflare credential handed out and forgets them, so the next request mints a
+---fresh one. Runs when the usage cap stops relaying: Cloudflare drops a call on a revoked
+---credential within about five minutes and bills it until then.
+function ice.revokeAll()
+    local all = issued
+    issued = {}
+    for _, entry in pairs(all) do revokeCloudflare(entry.usernames) end
 end
 
 ---The self-hosted relay (sd_phone_turn_url) as one RTCIceServer entry, or nil when none is set.
@@ -245,7 +263,7 @@ end
 ---@return boolean
 function ice.cloudflareConfigured()
     local tokenId, apiToken = cloudflareConvars()
-    return TURN.Provider == 'cloudflare' and tokenId ~= '' and apiToken ~= ''
+    return (TURN.Provider or 'cloudflare') == 'cloudflare' and tokenId ~= '' and apiToken ~= ''
 end
 
 util.onCleanup(function(src)
@@ -253,5 +271,7 @@ util.onCleanup(function(src)
     issued[src] = nil
     if gone then revokeCloudflare(gone.usernames) end
 end)
+
+turncap.onBlocked(ice.revokeAll)
 
 return ice

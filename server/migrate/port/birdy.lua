@@ -12,15 +12,9 @@ local store = require 'server.migrate.store'
 ---@type table Shared helpers (server.util): trim, truthy, ids.
 local util  = require 'server.util'
 
----Trim and clamp to `n` chars, or nil when empty.
----@param s any
----@param n integer
----@return string|nil
-local function clamp(s, n)
-    local v = util.trim(s)
-    if v == '' then return nil end
-    return v:sub(1, n)
-end
+---@type fun(v: any, maxLen: integer): string|nil Trimmed text capped to maxLen bytes on a whole
+---UTF-8 character, nil when empty (server.util limitedString).
+local clamp = util.limitedString
 
 ---@param v any
 ---@return 0|1
@@ -206,7 +200,7 @@ function M.run(ctx)
     if section('twitter_notifications') then
         for _, n in ipairs(store.lbTwNotifications()) do
             local id = clamp(n.id, 16)
-            local recipient, actor = clamp(n.username, 32), clamp(n['from'], 32)
+            local recipient, actor = clamp(n.username, 32), clamp(n.from, 32)
             local kind = KINDS[tostring(n.type or ''):lower()]
             local post = clamp(n.tweet_id, 16)
             if id and kind and recipient and actor and known[recipient] and known[actor] then

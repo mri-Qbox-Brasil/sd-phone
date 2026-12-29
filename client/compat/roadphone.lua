@@ -28,6 +28,9 @@ local config = require 'configs.config'
 
 ---@type table Weather bridge (bridge.client.weather): the live reading behind getWeather.
 local weather = require 'bridge.client.weather'
+---@type table<string, { finish: string, row: integer }> How the props pack colours each frame colour
+---(client.phonetints): which model getPhoneProp names.
+local PHONE_TINTS = require 'client.phonetints'
 
 ---@type any[] AddEventHandler cookies for every registered export handler.
 local exportCookies = {}
@@ -168,9 +171,14 @@ registerExport('setPhoneBoxActive', function(active)
 end)
 
 ---getPhoneProp(itemName?): the prop model the phone is held with. sd-phone models the prop on the
----FRAME COLOUR of the phone last opened rather than on an item name, so the argument is ignored.
-registerExport('getPhoneProp', function(_itemName)
-    return (config.Phone.PropPrefix or 'sd_phone_') .. frameColor
+---FRAME COLOUR of the phone last opened rather than on an item name, so the argument is ignored. A
+---props pack with the tint palette has one model per finish, which the caller gets uncoloured (the
+---palette's first row, black) unless it puts the colour's row on it itself.
+registerExport('getPhoneProp', function()
+    local prefix = config.Phone.PropPrefix or 'sd_phone_'
+    local tint = PHONE_TINTS[frameColor]
+    if tint and IsModelInCdimage(joaat(prefix .. tint.finish)) then return prefix .. tint.finish end
+    return prefix .. frameColor
 end)
 
 -- Identity and shell readings.
@@ -510,7 +518,7 @@ end)
 
 ---roadphone:client:addContact(firstname, lastname, number, picture, note, mail, company): saves a
 ---contact through the phone's own validated add path.
-eventCookies[#eventCookies + 1] = RegisterNetEvent('roadphone:client:addContact', function(firstname, lastname, number, picture, _note, mail)
+eventCookies[#eventCookies + 1] = RegisterNetEvent('roadphone:client:addContact', function(firstname, lastname, number, picture, _, mail)
     local name = ('%s %s'):format(firstname or '', lastname or '')
     ask('sd-phone:server:contacts:add', {
         name   = (name:gsub('^%s+', ''):gsub('%s+$', '')),

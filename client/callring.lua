@@ -95,7 +95,7 @@ if cfg.Enabled ~= false then
 
     ---Server to client: a player's phone started or stopped ringing out loud. The local player is
     ---skipped, since their own ringtone already plays on their own phone.
-    AddStateBagChangeHandler('phoneRinging', nil, function(bagName, _key, value)
+    AddStateBagChangeHandler('phoneRinging', nil, function(bagName, _, value)
         local src = bagOwner(bagName)
         if not src or src == cache.serverId then return end
 
@@ -108,6 +108,19 @@ if cfg.Enabled ~= false then
         end
     end)
 end
+
+---A player leaving this client's scope takes their state bag with them, and no change handler
+---fires for it. A ring cleared while they are away would never be heard about, so the ring is
+---dropped here; if they come back still ringing the bag is sent again and the handler above
+---picks it up. Also fires when they disconnect. The server sends it as a net event, so a plain
+---AddEventHandler never runs and the client logs "not safe for net".
+---@param src number|string server id of the player who left scope
+RegisterNetEvent('onPlayerDropped', function(src)
+    src = tonumber(src)
+    if not src or not ringing[src] then return end
+    ringing[src] = nil
+    push()
+end)
 
 ---A phone left ringing when the resource stops would keep playing on every listener's page, since
 ---nothing else clears it.

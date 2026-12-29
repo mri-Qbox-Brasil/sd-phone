@@ -3,12 +3,9 @@ local framework   = require 'bridge.shared.framework'
 ---@type table Inventory resource detection (bridge.shared.inventory_id): first-started candidate.
 local inventoryId = require 'bridge.shared.inventory_id'
 ---@type table Player bridge (bridge.server.player): framework-native player object resolution.
-local player_mod  = require 'bridge.server.player'
+local playerMod  = require 'bridge.server.player'
 ---@type table|nil ox_core helpers (bridge.shared.oxcore); nil on every other framework.
 local ox          = framework.name == 'ox' and require 'bridge.shared.oxcore' or nil
----@type table|nil ND_Core helpers (bridge.shared.ndcore); nil on every other framework.
-local nd          = framework.name == 'nd' and require 'bridge.shared.ndcore' or nil
-
 ---@type table Money module; the table returned at end of file. Personal money + black-money
 ---operations. Black money is the black_money item on ox_inventory, the markedbills item with
 ---metadata worth on QBCore, and a true account on ESX; each path is dispatched once at module load.
@@ -39,20 +36,36 @@ local function oxAccount(source)
     return cid and ox.account(cid) or nil
 end
 
----Credit one of the player's framework accounts (cash, bank, ...). Returns nothing by contract;
----a no-op when the player can't be resolved.
+---ESX account balance read through a fresh getAccount call: the xPlayer handed across the
+---resource boundary is a copy, so its own fields never show a later change. Nil when the account
+---does not exist.
+---@param p table xPlayer
+---@param account string
+---@return number|nil
+local function esxBalance(p, account)
+    local acc = p.getAccount(account)
+    return acc and (tonumber(acc.money) or 0) or nil
+end
+
+---Credit one of the player's framework accounts (cash, bank, ...). False when the player can't be
+---resolved, and on ESX when the balance did not go up (ESX declines silently); nil otherwise.
 ---@param source number
 ---@param moneyType string
 ---@param amount number
 ---@param reason? string Optional reason string passed to the framework's logger.
+---@return boolean|nil added
 function money.add(source, moneyType, amount, reason)
-    local p = player_mod.get(source)
-    if not p then return end
+    local p = playerMod.get(source)
+    if not p then return false end
 
     if framework.qb then
         p.Functions.AddMoney(convertType(moneyType), amount, reason)
     elseif framework.name == 'esx' then
-        p.addAccountMoney(convertType(moneyType), amount)
+        local account = convertType(moneyType)
+        local before = esxBalance(p, account)
+        if not before then return false end
+        pcall(p.addAccountMoney, account, amount)
+        return (esxBalance(p, account) or before) > before
     elseif framework.name == 'ox' then
         if oxIsCash(moneyType) then
             require('bridge.server.inventory').add(source, 'money', amount)
@@ -73,14 +86,17 @@ end
 ---@param reason? string Optional reason string passed to the framework's logger.
 ---@return boolean removed
 function money.remove(source, moneyType, amount, reason)
-    local p = player_mod.get(source)
+    local p = playerMod.get(source)
     if not p then return false end
 
     if framework.qb then
         return p.Functions.RemoveMoney(convertType(moneyType), amount, reason) ~= false
     elseif framework.name == 'esx' then
-        p.removeAccountMoney(convertType(moneyType), amount)
-        return true
+        local account = convertType(moneyType)
+        local before = esxBalance(p, account)
+        if not before then return false end
+        pcall(p.removeAccountMoney, account, amount)
+        return (esxBalance(p, account) or before) < before
     elseif framework.name == 'ox' then
         if oxIsCash(moneyType) then
             return require('bridge.server.inventory').remove(source, 'money', amount)
@@ -106,7 +122,7 @@ end
 ---@param moneyType string
 ---@return number
 function money.get(source, moneyType)
-    local p = player_mod.get(source)
+    local p = playerMod.get(source)
     if not p then return 0 end
 
     if framework.qb then
@@ -180,7 +196,7 @@ local function chooseGetBlack()
     end
     if framework.name == 'esx' then
         return function(src)
-            local p = player_mod.get(src); if not p then return 0 end
+            local p = playerMod.get(src); if not p then return 0 end
             local account = p.getAccount('black_money')
             return account and account.money or 0
         end
@@ -214,13 +230,13 @@ local function chooseAddBlack()
     end
     if framework.qb and inventoryId.name == 'qb-inventory' then
         return function(src, amount)
-            local p = player_mod.get(src); if not p then return false end
+            local p = playerMod.get(src); if not p then return false end
             return p.Functions.AddItem('markedbills', 1, false, { worth = amount })
         end
     end
     if framework.name == 'esx' then
         return function(src, amount)
-            local p = player_mod.get(src); if not p then return false end
+            local p = playerMod.get(src); if not p then return false end
             p.addAccountMoney('black_money', amount)
             return true
         end
@@ -254,7 +270,7 @@ local function chooseRemoveBlack()
     end
     if framework.qb and inventoryId.name == 'qb-inventory' then
         return function(src, amount)
-            local p = player_mod.get(src); if not p then return false end
+            local p = playerMod.get(src); if not p then return false end
             local bills = exports['qb-inventory']:GetItemsByName(src, 'markedbills')
             if not bills then return false end
 
@@ -283,7 +299,7 @@ local function chooseRemoveBlack()
     end
     if framework.name == 'esx' then
         return function(src, amount)
-            local p = player_mod.get(src); if not p then return false end
+            local p = playerMod.get(src); if not p then return false end
             local account = p.getAccount('black_money')
             if not account or (tonumber(account.money) or 0) < amount then return false end
             p.removeAccountMoney('black_money', amount)

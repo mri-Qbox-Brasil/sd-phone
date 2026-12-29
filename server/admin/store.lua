@@ -1,6 +1,6 @@
 ---@type table Framework detection (bridge.shared.framework): name ('qb'|'esx').
 local framework = require 'bridge.shared.framework'
----@type table Shared server helpers (server.util): digits + index bootstrap.
+---@type table Shared server helpers (server.util): digits, truthy.
 local util = require 'server.util'
 ---@type table|nil AI Core helpers (bridge.server.aicore): names and search; nil on every other framework.
 local aicore = framework.aicore and require 'bridge.server.aicore' or nil
@@ -27,7 +27,8 @@ local BIRDY_HANDLES_FOR_CID = [[
     WHERE a.app = 'birdy' AND s.citizenid = ?
 ]]
 
----Creates the audit table and the phone-number search index idempotently.
+---Creates the audit table idempotently. The phone-number index it searches by belongs to the
+---settings store, which owns phone_settings.
 function store.ensureSchema()
     MySQL.query.await([[
         CREATE TABLE IF NOT EXISTS phone_admin_audit (
@@ -42,7 +43,6 @@ function store.ensureSchema()
             INDEX idx_admin_audit_target (target_cid)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     ]])
-    util.ensureIndex('phone_settings', 'idx_phone_settings_number', '(phone_number)')
 end
 
 ---Appends one audit row. Never throws; a failed insert only prints.
@@ -171,7 +171,8 @@ end
 ---@param query string raw search text (>= 2 chars, enforced by the caller)
 ---@param limit integer page size
 ---@param offset integer merged rows to skip (previous pages)
----@return table[] hits { citizenid, matchedOn }, integer|nil nextOffset
+---@return table[] hits rows carrying citizenid and matchedOn
+---@return integer|nil nextOffset
 function store.searchPlayers(query, limit, offset)
     local like   = '%' .. escapeLike(query) .. '%'
     local digits = util.digits(query)
@@ -229,7 +230,8 @@ end
 ---Players page's default listing. Keyset-paginated on (newest device row, citizenid). Read-only.
 ---@param cursor string|nil opaque "ts:cid" cursor from the previous page
 ---@param limit integer page size (already clamped)
----@return table[] hits { citizenid, matchedOn }, string|nil nextCursor
+---@return table[] hits rows carrying citizenid and matchedOn
+---@return string|nil nextCursor
 function store.listRecentPlayers(cursor, limit)
     local ts, cid
     if type(cursor) == 'string' and cursor ~= '' then
@@ -1499,7 +1501,7 @@ function store.mediaWall(limit)
     local n = math.floor(tonumber(limit) or 40)
     local out = {}
 
-    local function pull(app, sql, shape)
+    local function pull(_, sql, shape)
         local okQuery, rows = pcall(MySQL.query.await, (sql):format(n))
         if not okQuery or not rows then return end
         for _, r in ipairs(rows) do shape(r) end

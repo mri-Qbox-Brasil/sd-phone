@@ -20,6 +20,8 @@ local MAIL_DOMAIN = config.Mail.Domain
 local actions     = {}
 
 local util = require 'server.util'
+---@type table Node crypto bridge (server.crypto): CSPRNG draws.
+local crypto = require 'server.crypto'
 local ok, fail, digits, trim = util.ok, util.fail, util.digits, util.trim
 
 
@@ -39,14 +41,19 @@ local LEGACY_HASHERS = {
     mail  = mailStore.hashPassword,
 }
 
--- Password-guessing budget, keyed on the caller rather than the account being guessed: a
--- per-target bucket would let anyone lock a player out of their own login by burning it.
+-- Password-guessing budget. The caller's own bucket stops one character hammering; the
+-- per-account bucket is what stops a crowd of alts splitting the work, so it sits well above
+-- what one caller can spend and only a coordinated flood can fill it.
 ---@type integer Guess window in milliseconds.
 local GUESS_WINDOW   = 300000
----@type integer Sign-in attempts allowed per caller per window.
+---@type integer Minimum gap between password checks, per caller and per account (ms).
+local GUESS_GAP      = 1000
+---@type integer Sign-in attempts allowed per caller per window, shared by every sign-in form.
 local LOGIN_MAX      = 15
 ---@type integer Password changes allowed per caller per window.
 local CHANGE_MAX     = 10
+---@type integer Password checks allowed against one account per window, from everyone.
+local TARGET_MAX     = 30
 
 ---True when the caller holds the account. Mail keys ownership by mailbox address, every other
 ---app by session.
@@ -57,9 +64,9 @@ local CHANGE_MAX     = 10
 local function ownsAccount(app, cid, acc)
     if app == 'mail' then
         local want  = tostring(acc.username or ''):lower()
-        local boxes = mailStore.listAccountsForCitizen(cid) or {}
+        local boxes = mailStore.listEmailsForCitizen(cid) or {}
         for i = 1, #boxes do
-            if tostring(boxes[i].email or ''):lower() == want then return true end
+            if tostring(boxes[i]):lower() == want then return true end
         end
         return false
     end
@@ -71,6 +78,31 @@ local function ownsAccount(app, cid, acc)
 end
 
 
+
+---Spends one password check from the caller's budget for `scope`. Every check costs an scrypt
+---on the server, so this runs before the account lookup and a refused call never reaches the
+---hash. The sign-in forms of every app pass 'accounts:login', so a caller cannot collect a fresh
+---budget per app.
+---@param cid string caller citizenid
+---@param scope string caller budget key, e.g. 'accounts:login'
+---@param max? integer checks allowed per window, LOGIN_MAX when omitted
+---@return boolean allowed
+function actions.allowGuess(cid, scope, max)
+    return util.cooldown(cid, scope, GUESS_GAP)
+        and util.rateLimit(cid, scope, GUESS_WINDOW, max or LOGIN_MAX)
+end
+
+---Spends one password check from the budget of the account being checked, shared by everyone
+---who tries it. Runs after the lookup and before the hash, so alts splitting a guessing run
+---between them still meet one ceiling per account.
+---@param app string account app key
+---@param username string account username (a mailbox address for Mail)
+---@return boolean allowed
+function actions.allowGuessOn(app, username)
+    local key = 'account\0' .. tostring(app) .. '\0' .. tostring(username or ''):lower()
+    return util.cooldown(key, 'accounts:guess', GUESS_GAP)
+        and util.rateLimit(key, 'accounts:guess', GUESS_WINDOW, TARGET_MAX)
+end
 
 ---@type integer Longest password any creation path accepts.
 local MAX_PASSWORD_LEN = math.max(64, config.Birdy.MaxPasswordLength or 0, config.Mail.MaxPasswordLength or 0)
@@ -274,8 +306,7 @@ function actions.login(source, payload)
     if not DIRECT_APPS[app] then return fail('accounts.unknownApp', 'Unknown app') end
     local cid = player.getIdentifier(source); if not cid then return fail('accounts.playerNotFound', 'Player not found') end
 
-    if not util.cooldown(cid, 'accounts:login', 1000)
-        or not util.rateLimit(cid, 'accounts:login', GUESS_WINDOW, LOGIN_MAX) then
+    if not actions.allowGuess(cid, 'accounts:login') then
         return fail('accounts.tooManySignAttemptsTry', 'Too many sign-in attempts. Try again shortly')
     end
 
@@ -288,6 +319,9 @@ function actions.login(source, payload)
         if not e:find('@', 1, true) then e = e .. '@' .. MAIL_DOMAIN end
         local matches = store.findAccountsByContact(app, e, nil)
         if #matches == 1 then acc = matches[1] end
+    end
+    if acc and not actions.allowGuessOn(app, acc.username) then
+        return fail('accounts.tooManySignAttemptsTry', 'Too many sign-in attempts. Try again shortly')
     end
     if not acc or not actions.verifyPassword(acc, payload.password) then
         return fail('accounts.wrongUsernamePassword', 'Wrong username or password')
@@ -315,8 +349,8 @@ function actions.logout(source, payload)
     if not current then return ok({ switchedTo = nil }) end
     store.clearAccountSession(app, cid, current.id)
 
-    local next_ = store.getSessionAccount(app, cid)
-    return ok({ switchedTo = next_ and next_.username or nil, me = next_ and publicAccount(next_) or nil })
+    local nextAccount = store.getSessionAccount(app, cid)
+    return ok({ switchedTo = nextAccount and nextAccount.username or nil, me = nextAccount and publicAccount(nextAccount) or nil })
 end
 
 ---Signs `cid` out of every account in one app, or out of every account app at once when `app` is
@@ -331,8 +365,8 @@ function actions.signOutEverywhere(cid, app)
     -- Mail predates the engine and keeps its sessions in its own table, so it is never covered by
     -- the shared session clears below.
     if app == nil or app == 'mail' then
-        for _, acc in ipairs(mailStore.listAccountsForCitizen(cid)) do
-            if mailStore.removeSession(acc.email, cid) then signedOut = signedOut + 1 end
+        for _, email in ipairs(mailStore.listEmailsForCitizen(cid)) do
+            if mailStore.removeSession(email, cid) then signedOut = signedOut + 1 end
         end
     end
 
@@ -446,7 +480,8 @@ end
 
 ---Signs the caller into another of their own saved accounts without retyping the password. The
 ---vault is a convenience, not an authority: its stored password is verified against the account,
----so a stale entry fails rather than granting access.
+---so a stale entry fails rather than granting access. Anyone can write any login into their own
+---vault, which makes that check a password guess, so it spends the sign-in budget like one.
 ---@param source number player server id
 ---@param payload table|nil client-supplied { app, username }
 ---@return table envelope on success data = { me }
@@ -477,6 +512,9 @@ function actions.switchAccount(source, payload)
     if not saved then return fail('accounts.noSavedPasswordAccount', 'No saved password for that account') end
 
     local acc = store.getAccount(app, saved.username)
+    if acc and not (actions.allowGuess(cid, 'accounts:login') and actions.allowGuessOn(app, acc.username)) then
+        return fail('accounts.tooManySignAttemptsTry', 'Too many sign-in attempts. Try again shortly')
+    end
     if not acc or not actions.verifyPassword(acc, saved.password) then
         return fail('accounts.savedPasswordNoLongerWorks', 'Saved password no longer works. Sign in again')
     end
@@ -590,7 +628,7 @@ function actions.requestReset(source, payload)
     local acc, channel = resolveRecovery(app, identity)
     if not acc then return ok({}) end
 
-    local code = ('%06d'):format(math.random(0, 999999))
+    local code = ('%06d'):format(crypto.randomInt(0, 999999))
     local sent
     if channel == 'email' then
         sent = delivery.sendCodeEmail(acc.email, app, code)
@@ -639,8 +677,24 @@ function actions.suggestCode(source, payload)
     return ok({})
 end
 
+---Ends every sign-in on an account whose password just changed except keepCid's. It has to run
+---before the vault sync, which hands the new password to whoever is still signed in. Mail keeps
+---its sign-ins in its own tables.
+---@param app string account app key
+---@param acc table account row
+---@param keepCid? string the character who changed it; nil ends every sign-in
+local function signOutOthers(app, acc, keepCid)
+    if app == 'mail' then
+        mailStore.keepOnlySession(acc.username, keepCid)
+    else
+        store.clearOtherSessions(app, acc.id, keepCid)
+    end
+end
+
 ---Redeems a reset code and sets a new password, enforcing expiry and attempt limits, deleting
----the code on success, and syncing mail's credential column and vault copies.
+---the code on success, signing every other character out of the account and syncing the vault
+---copies. Mail's own credential column is cleared rather than rewritten: the engine account holds
+---the password, and that column only ever held the old in-file digest, which is cheap to crack.
 ---@param source number player server id
 ---@param payload { app: string, identity: string, code: string, password: string }|nil
 ---@return table envelope
@@ -667,17 +721,17 @@ function actions.confirmReset(source, payload)
 
     local password, pr = validPassword(payload.password); if not password then return pr end
 
+    local resetter = player.getIdentifier(source)
     store.setPassword(acc.id, store.hashPassword(password))
-    if app == 'mail' then
-        mailStore.setPasswordHash(acc.username, mailStore.hashPassword(password))
-    end
-    store.syncVaultPassword(app, acc.username, password)
+    if app == 'mail' then mailStore.setPasswordHash(acc.username, '') end
+    signOutOthers(app, acc, resetter)
+    store.syncVaultPassword(app, acc.username, password, acc.id, resetter)
     resetCodes[key] = nil
     return ok()
 end
 
----Changes an account's password using the current password, syncing mail's credential column
----and saved Passwords-app copies.
+---Changes an account's password using the current password. Like confirmReset, it signs every
+---other character out, syncs the saved Passwords-app copies and clears mail's old credential column.
 ---@param source number player server id
 ---@param payload { app?: string, identity?: string, currentPassword?: string, newPassword?: string }
 ---@return table envelope
@@ -686,23 +740,27 @@ function actions.changePassword(source, payload)
     local app = payload.app
     if not ALL_APPS[app] then return fail('accounts.unknownApp', 'Unknown app') end
     local cid = player.getIdentifier(source); if not cid then return fail('accounts.playerNotFound', 'Player not found') end
-    if not util.cooldown(cid, 'accounts:changePassword', 1000)
-        or not util.rateLimit(cid, 'accounts:changePassword', GUESS_WINDOW, CHANGE_MAX) then
+    if not actions.allowGuess(cid, 'accounts:changePassword', CHANGE_MAX) then
         return fail('accounts.tooManyAttemptsTryAgain', 'Too many attempts. Try again shortly')
     end
 
     local username = trim(payload.identity or '')
     if username == '' then return fail('accounts.accountRequired', 'Account is required') end
     local acc = store.getAccount(app, username)
-    if not acc or not ownsAccount(app, cid, acc) or not actions.verifyPassword(acc, payload.currentPassword) then
+    if not acc or not ownsAccount(app, cid, acc) then
+        return fail('accounts.currentPasswordIncorrect', 'Current password is incorrect')
+    end
+    if not actions.allowGuessOn(app, acc.username) then
+        return fail('accounts.tooManyAttemptsTryAgain', 'Too many attempts. Try again shortly')
+    end
+    if not actions.verifyPassword(acc, payload.currentPassword) then
         return fail('accounts.currentPasswordIncorrect', 'Current password is incorrect')
     end
     local password, pr = validPassword(payload.newPassword); if not password then return pr end
     store.setPassword(acc.id, store.hashPassword(password))
-    if app == 'mail' then
-        mailStore.setPasswordHash(acc.username, mailStore.hashPassword(password))
-    end
-    store.syncVaultPassword(app, acc.username, password)
+    if app == 'mail' then mailStore.setPasswordHash(acc.username, '') end
+    signOutOthers(app, acc, cid)
+    store.syncVaultPassword(app, acc.username, password, acc.id, cid)
     return ok()
 end
 
@@ -809,8 +867,8 @@ function actions.myEmail(source)
     local cid = player.getIdentifier(source)
     if not cid then return ok({ emails = {} }) end
     local emails = {}
-    for _, acc in ipairs(mailStore.listAccountsForCitizen(cid)) do
-        if acc.email and acc.email ~= '' then emails[#emails + 1] = acc.email end
+    for _, email in ipairs(mailStore.listEmailsForCitizen(cid)) do
+        if email ~= '' then emails[#emails + 1] = email end
     end
     return ok({ email = emails[1], emails = emails })
 end

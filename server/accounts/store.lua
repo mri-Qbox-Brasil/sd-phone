@@ -346,6 +346,19 @@ function store.clearAccountSession(app, citizenid, accountId)
     ) or 0
 end
 
+---Ends every session on one account except keepCid's, so a new password locks out whoever else
+---knew the old one. A nil keepCid ends them all.
+---@param app string account app key
+---@param accountId number account row id
+---@param keepCid? string citizen whose session stays
+---@return integer cleared sessions removed
+function store.clearOtherSessions(app, accountId, keepCid)
+    return MySQL.update.await(
+        'DELETE FROM phone_app_sessions WHERE app = ? AND account_id = ? AND citizenid <> ?',
+        { app, accountId, keepCid or '' }
+    ) or 0
+end
+
 ---Signs a citizen out of every app at once (idempotent).
 ---@param citizenid string framework per-character id
 ---@return integer cleared sessions removed
@@ -514,15 +527,30 @@ function store.deleteVaultEntry(citizenid, id)
     MySQL.update.await('DELETE FROM phone_passwords WHERE citizenid = ? AND id = ?', { citizenid, id })
 end
 
----Updates every saved vault copy of this login to the new password.
+---Updates the saved vault copies of this login, but only those kept by characters signed in to the
+---account and by the character changing the password. A vault entry can be saved for any username
+---without its password, so updating every row with the same name would hand the new password to
+---anyone who saved an entry for someone else's account, or for a name registered later.
 ---@param app string account app key
----@param username string account username
+---@param username string account username (the mailbox address for Mail)
 ---@param password string the new plaintext password, encrypted before it is written
-function store.syncVaultPassword(app, username, password)
-    MySQL.update.await(
-        'UPDATE phone_passwords SET password = ? WHERE app = ? AND username = ?',
-        { sealSecret(password), app, username }
-    )
+---@param accountId number phone_app_accounts id, whose sessions name the signed-in characters
+---@param changerCid string|nil the character changing the password, whose own copy also updates
+function store.syncVaultPassword(app, username, password, accountId, changerCid)
+    local params = { sealSecret(password), app, username, changerCid or '' }
+    local signedIn
+    if app == 'mail' then
+        signedIn = 'SELECT citizenid FROM phone_mail_sessions WHERE email = ?'
+        params[#params + 1] = username
+    else
+        signedIn = 'SELECT citizenid FROM phone_app_sessions WHERE app = ? AND account_id = ?'
+        params[#params + 1] = app
+        params[#params + 1] = accountId or 0
+    end
+    MySQL.update.await(([[
+        UPDATE phone_passwords SET password = ?
+        WHERE app = ? AND username = ? AND (citizenid = ? OR citizenid IN (%s))
+    ]]):format(signedIn), params)
 end
 
 ---Migrates credentials once from the Birdy and Mail tables: Birdy profiles become accounts and

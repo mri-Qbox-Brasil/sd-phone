@@ -114,7 +114,7 @@ local function notifyBusiness(jobName)
     if not jobName or BLACKLIST[jobName] then return end
     for _, tsrc in pairs(player.onlineCidMap()) do
         if job.getName(tsrc) == jobName then
-            TriggerClientEvent('sd-phone:client:services:invoices', tsrc, {})
+            TriggerClientEvent('sd-phone:client:services:invoices', tsrc)
         end
     end
 end
@@ -125,6 +125,15 @@ end
 ---@return string
 local function codeOf(id)
     return (tostring(id):gsub('^bill_', '')):sub(1, 6):upper()
+end
+
+---Puts a paid invoice back to pending after its payment fell through, logging when it stays paid
+---so the mismatch with the money can be fixed by hand.
+---@param id string invoice id
+local function revertPayment(id)
+    if not store.revertToPending(id) then
+        print(('^1[sd-phone:invoices]^0 invoice %s stays marked paid but its payment did not complete'):format(id))
+    end
 end
 
 ---Shapes one invoice row for the business's sent list.
@@ -298,7 +307,7 @@ function invoices.create(src, payload)
             bodyVars = { name = label, amount = money },
             time = 'now',
         })
-        TriggerClientEvent('sd-phone:client:services:invoices', tsrc, {})
+        TriggerClientEvent('sd-phone:client:services:invoices', tsrc)
     end
 
     ---First-party hook: fires once per created invoice; targetSource is nil when the target is offline.
@@ -332,7 +341,7 @@ function invoices.cancel(src, payload)
     if not store.markCancelled(id) then return fail('services.invoiceNoLongerPending', 'That invoice is no longer pending') end
 
     local tsrc = player.getSourceByIdentifier(inv.target_cid)
-    if tsrc then TriggerClientEvent('sd-phone:client:services:invoices', tsrc, {}) end
+    if tsrc then TriggerClientEvent('sd-phone:client:services:invoices', tsrc) end
     notifyBusiness(myJob)
     return invoices.list(src)
 end
@@ -448,7 +457,7 @@ function invoices.personalCreate(src, payload)
             bodyVars = { name = senderShown, amount = money },
             time = 'now',
         })
-        TriggerClientEvent('sd-phone:client:services:invoices', tsrc, {})
+        TriggerClientEvent('sd-phone:client:services:invoices', tsrc)
     end
 
     ---First-party hook: fires once per created invoice; job is nil for a personal invoice.
@@ -480,7 +489,7 @@ function invoices.personalCancel(src, payload)
     if not store.markCancelled(id) then return fail('services.invoiceNoLongerPending', 'That invoice is no longer pending') end
 
     local tsrc = player.getSourceByIdentifier(inv.target_cid)
-    if tsrc then TriggerClientEvent('sd-phone:client:services:invoices', tsrc, {}) end
+    if tsrc then TriggerClientEvent('sd-phone:client:services:invoices', tsrc) end
     return invoices.personalSent(src)
 end
 
@@ -522,7 +531,7 @@ function invoices.pay(src, payload)
 
     local code = codeOf(id)
     if not bank.removeMoney(src, amount, ('Invoice %s'):format(code)) then
-        store.revertToPending(id)
+        revertPayment(id)
         return fail('services.couldNotTakeFromAccount', 'Could not take that from your account')
     end
 
@@ -566,9 +575,13 @@ function invoices.pay(src, payload)
     end
 
     if not credited then
-        -- Payout leg failed: refund the payer and put the invoice back to pending.
-        bank.addMoney(src, amount, 'Invoice refund')
-        store.revertToPending(id)
+        -- Payout leg failed: refund the payer and put the invoice back to pending. When the refund
+        -- fails too the invoice stays paid, so it cannot be charged twice, and is logged.
+        if bank.addMoney(src, amount, 'Invoice refund') then
+            revertPayment(id)
+        else
+            print(('^1[sd-phone:invoices]^0 refund of $%d to %s for invoice %s failed; invoice left paid'):format(amount, cid, id))
+        end
         return fail('services.couldNotCompletePayment', 'Could not complete the payment')
     end
 
@@ -608,7 +621,7 @@ function invoices.pay(src, payload)
             body  = body,
             time  = 'now',
         })
-        if personal then TriggerClientEvent('sd-phone:client:services:invoices', ssrc, {}) end
+        if personal then TriggerClientEvent('sd-phone:client:services:invoices', ssrc) end
     end
     notifyBusiness(inv.job)
 

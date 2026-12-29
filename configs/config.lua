@@ -18,6 +18,7 @@ local config = {
     -- Per-group settings (one file each).
     Framework   = require 'configs.framework',    -- ox_core group type mapping (other frameworks need none)
     Phone       = require 'configs.phone',        -- open/close, keybind, safety blocks
+    PhoneStore  = require 'configs.phonestore',   -- the phones the case stores' clerks sell
     Lockscreen  = require 'configs.lockscreen',    -- wallpaper, clock format
     Apps        = require 'configs.apps',          -- dock, wallpaper, app catalog + enable flags
     StatusBar   = require 'configs.statusbar',     -- carrier / signal / battery
@@ -51,6 +52,7 @@ local config = {
     Cookie      = require 'configs.cookie',        -- clicker mini-game + leaderboard
     Casino      = require 'configs.casino',        -- Casino app: blackjack/roulette/slots table limits + spin cadence
     Stocks      = require 'configs.stocks',         -- stock + crypto market, brokerage wallet
+    Cases       = require 'configs.cases',          -- phone cases: prices and limits
     Radio       = require 'configs.radio',          -- frequencies + job-restricted bands
     Music       = require 'configs.music',          -- which URL sources the Music library accepts
     WeazelNews  = require 'configs.weazelnews',     -- broadcast network: staff-published articles + breaking ticker

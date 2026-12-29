@@ -30,7 +30,7 @@ local SV           = config.Services
 ---@type table[] Configured company entries (SV.Companies), in directory order.
 local COMPANIES    = SV.Companies or {}
 ---@type integer ESX-only fallback boss grade for companies without their own bossGrade override.
-local DEFAULT_BOSS = SV.DefaultBossGrade or 3
+local DEFAULT_BOSS = SV.DefaultBossGrade
 ---@type string Job a fired or resigning employee is reset to.
 local UNEMPLOYED   = SV.UnemployedJob or 'unemployed'
 ---@type integer Cap on how many rows the boss roster returns.
@@ -56,10 +56,11 @@ local BLACKLIST = {}
 for _, j in ipairs(SV.JobBlacklist or { 'unemployed' }) do BLACKLIST[j] = true end
 BLACKLIST[UNEMPLOYED] = true
 
----ESX boss-grade threshold for a job: the per-company bossGrade override, else DefaultBossGrade.
+---ESX boss-grade threshold for a job: the per-company bossGrade override, else DefaultBossGrade;
+---nil when neither is set, which job.isBoss reads as "the grade named boss".
 ---QBCore/QBox ignore this - job.isBoss reads the grade's isboss flag there.
 ---@param jobName string framework job name
----@return integer
+---@return integer|nil
 local function esxBossGrade(jobName)
     local entry = byJob[jobName]
     return (entry and entry.bossGrade) or DEFAULT_BOSS
@@ -82,6 +83,8 @@ local REPLY_MAX = 30
 ---@type integer Thread opens one viewer may register per window. Marking read costs a thread-
 ---existence SELECT on any key the company whitelist misses, so the endpoint still needs a ceiling.
 local READ_MAX = 90
+---@type number How close, in metres, a boss must stand to hire on a single-job framework.
+local HIRE_RANGE <const> = 10.0
 
 
 
@@ -192,26 +195,29 @@ local function buildMyCompany(src)
         end
 
         local fired  = jobstore.pendingFireCids(myJob)
+        local multijob = job.supportsMultijob()
         local roster = {}
         for _, ecid in ipairs(order) do
             if fired[ecid] then goto continue end
             local r    = byCid[ecid]
             local esrc = online[ecid]
-            local status, grade
+            local status, level
             local st   = esrc and job.getState(esrc)
             if st and st.name == myJob then
                 local d = st.duty
                 status = (d == nil or d) and 'duty' or 'offduty'
-                grade  = r.fwGrade or r.savedGrade or 0
+                level  = job.getGrade(esrc)
+            elseif not multijob and r.fwGrade == nil then
+                goto continue
             else
                 status = 'away'
-                grade  = r.savedGrade or r.fwGrade or 0
+                level  = r.savedGrade or r.fwGrade or 0
             end
             roster[#roster + 1] = {
                 id     = ecid,
                 name   = r.name or ecid,
-                rank   = gradeMap[grade] or ('Grade ' .. tostring(grade)),
-                grade  = grade,
+                rank   = gradeMap[level] or ('Grade ' .. tostring(level)),
+                grade  = level,
                 status = status,
                 online = esrc ~= nil,
                 self   = ecid == realCid or nil,
@@ -241,31 +247,41 @@ local rosterAt = {}
 ---@type table<string, boolean> Jobs with a trailing roster push already scheduled.
 local rosterQueued = {}
 
----@type integer How long the on-duty map is reused, in ms. It walks every connected player, so
----each directory read rebuilding it cost one framework lookup per player.
-local DUTY_TTL = 5000
----@type { map: table<string, boolean>|nil, at: number } Memo of the last on-duty map.
-local dutyMemo = { map = nil, at = 0 }
+---Whether an employee counts as on duty for a company: the framework's duty where it has one, the
+---phone's own Duty toggle where it does not (ND, an older ESX). The duty comes from the bridge's job
+---index, so only a framework without one costs a prefs read, and that read is cached.
+---@param tsrc integer employee server id
+---@param jobName string the company's job
+---@param prefs? table their prefs for the job (store.getPrefs), read here when not passed
+---@return boolean
+local function staffOnDuty(tsrc, jobName, prefs)
+    local hit = job.indexed(tsrc)
+    if hit and hit.duty ~= nil then return hit.duty == true end
+    if not prefs then
+        local cid = player.getIdentifier(tsrc)
+        if not cid then return false end
+        prefs = store.getPrefs(cid, jobName)
+    end
+    return prefs.duty == true
+end
 
----Every job with at least one player on duty. Built once per directory read: asking per company
----would walk all online players again for each one. Reused for DUTY_TTL; a duty flip shows up in
----the public list within that window.
+---Every configured company with at least one player on duty, as staffOnDuty counts them: a company
+---whose framework has no duty is open while one of its staff has the phone's Duty toggle on.
 ---@return table<string, boolean> jobName -> true
 local function onDutyJobs()
-    local now = GetGameTimer()
-    if dutyMemo.map and now - dutyMemo.at >= 0 and now - dutyMemo.at < DUTY_TTL then return dutyMemo.map end
     local out = {}
-    for _, tsrc in pairs(player.onlineCidMap()) do
-        local st = job.getState(tsrc)
-        if st and st.duty == true and st.name then out[st.name] = true end
+    for _, c in ipairs(COMPANIES) do
+        for _, tsrc in ipairs(job.sourcesOf(c.job)) do
+            if staffOnDuty(tsrc, c.job) then out[c.job] = true break end
+        end
     end
-    dutyMemo = { map = out, at = now }
     return out
 end
 
 ---Tells every online boss of a job to refresh their roster; the push carries no data. Throttled
 ---per job: a burst of hires or duty flips coalesces into one leading push plus one trailing one,
----so every boss still ends on a current roster.
+---so every boss still ends on a current roster. Only the job's own members are asked whether they
+---are a boss, from the bridge's job index.
 ---@param jobName string|nil
 function actions.notifyRoster(jobName)
     if not jobName or BLACKLIST[jobName] then return end
@@ -283,9 +299,8 @@ function actions.notifyRoster(jobName)
     rosterAt[jobName] = now
 
     local esxBoss = esxBossGrade(jobName)
-    for _, tsrc in pairs(player.onlineCidMap()) do
-        local st = job.getState(tsrc)
-        if st and st.name == jobName and job.isBoss(tsrc, jobName, esxBoss) then
+    for _, tsrc in ipairs(job.sourcesOf(jobName)) do
+        if job.isBoss(tsrc, jobName, esxBoss) then
             TriggerClientEvent('sd-phone:client:services:rosterChanged', tsrc, {})
         end
     end
@@ -352,7 +367,6 @@ function actions.setDuty(src, payload)
 
     local on = payload.on == true
     job.setDuty(src, on)
-    dutyMemo.map = nil
     store.setDuty(cid, myJob, on)
     TriggerClientEvent('sd-phone:client:services:dutyChanged', src, { job = myJob, duty = on })
     TriggerEvent('sd-phone:services:dutyChanged', src, myJob, on)
@@ -406,7 +420,9 @@ function actions.deposit(src, payload)
         return fail('services.couldNotTakeFromAccount', 'Could not take that from your account')
     end
     if not society.addMoney(myJob, amount, 'Phone deposit') then
-        bank.addMoney(src, amount, 'Deposit refund')
+        if bank.addMoney(src, amount, 'Deposit refund') == false then
+            print(('^1[sd-phone:services]^0 deposit refund of %d to player %d failed after the %s account refused it'):format(amount, src, myJob))
+        end
         return fail('services.couldNotReachCompanyAccount', 'Could not reach the company account')
     end
     return ok({ myCompany = buildMyCompany(src) })
@@ -456,6 +472,32 @@ function actions.hire(src, payload)
     local targetCid = player.getRealIdentifier(targetId)
     if not targetCid then return fail('services.noPlayerWithIdOnline', 'No player with that ID is online') end
     if targetCid == cid then return fail('services.canTHireYourself', "You can't hire yourself") end
+
+    -- Without the Jobs tab an offer could never be accepted, so the hire applies at once, as
+    -- esx_society does.
+    if not job.supportsMultijob() then
+        local current = job.getName(targetId)
+        if current == myJob then return fail('services.theyAlreadyWorkHere', 'They already work here') end
+        -- Hiring replaces their job outright, so only someone without one, standing next to the
+        -- boss, can be taken on; nobody is pulled out of another company from across the map.
+        if current and not BLACKLIST[current] then return fail('services.noPlayerWithIdOnline', 'No player with that ID is online') end
+        local a, b = GetPlayerPed(src), GetPlayerPed(targetId)
+        if a == 0 or b == 0 or #(GetEntityCoords(a) - GetEntityCoords(b)) > HIRE_RANGE then
+            return fail('services.noPlayerWithIdOnline', 'No player with that ID is online')
+        end
+        if not job.set(targetId, myJob, grade) then return fail('services.couldNotUpdateTheirGrade', 'Could not update their grade') end
+        jobstore.addSaved(targetCid, myJob, grade)
+        TriggerClientEvent('sd-phone:client:notify', targetId, {
+            app = 'services', appId = 'services', title = label,
+            bodyKey = 'services.youWereHired', body = ('You were hired by %s.'):format(label),
+            bodyVars = { company = label },
+            time = 'now',
+        })
+        TriggerClientEvent('sd-phone:client:services:jobsChanged', targetId, {})
+        actions.notifyRoster(myJob)
+        return ok({ myCompany = buildMyCompany(src) })
+    end
+
     if jobstore.getSaved(targetCid)[myJob] then return fail('services.theyAlreadyWorkHere', 'They already work here') end
 
     jobstore.addInvite({
@@ -483,7 +525,7 @@ end
 ---grade, and online state; nil when they are not an employee.
 ---@param myJob string the boss's company job
 ---@param targetCid string target citizenid (payload-supplied; validated here by membership)
----@return { src?: number, online: boolean, activeHere: boolean, grade: number, fw: boolean, saved: boolean }|nil
+---@return { src?: number, online: boolean, activeHere: boolean, grade: number, fwGrade?: number, fw: boolean, saved: boolean }|nil
 local function memberInfo(myJob, targetCid)
     local fwGrade
     for _, e in ipairs(society.listEmployees(myJob)) do
@@ -495,8 +537,20 @@ local function memberInfo(myJob, targetCid)
 
     local tsrc       = player.getSourceByRealIdentifier(targetCid)
     local activeHere = tsrc ~= nil and job.getName(tsrc) == myJob
-    local grade      = activeHere and (fwGrade or savedGrade or 0) or (savedGrade or fwGrade or 0)
-    return { src = tsrc, online = tsrc ~= nil, activeHere = activeHere, grade = grade, fw = fwGrade ~= nil, saved = savedGrade ~= nil }
+    -- One job at a time: a saved copy the framework no longer backs is a member who left.
+    if not activeHere and fwGrade == nil and not job.supportsMultijob() then return nil end
+
+    -- ESX writes users.job_grade on its save timer and the saved copy is only refreshed on load,
+    -- so the live grade wins, then a pending grade still based on the stored one, then the store.
+    local grade
+    if activeHere then
+        grade = job.getGrade(tsrc)
+    elseif saved and saved.pending and fwGrade ~= nil and tonumber(saved.from) == fwGrade then
+        grade = savedGrade
+    else
+        grade = fwGrade or savedGrade or 0
+    end
+    return { src = tsrc, online = tsrc ~= nil, activeHere = activeHere, grade = grade, fwGrade = fwGrade, fw = fwGrade ~= nil, saved = savedGrade ~= nil }
 end
 
 ---Takes a member out of `jobName`: framework fire when they are working it now, else a pending
@@ -512,7 +566,7 @@ local function dismiss(jobName, targetCid, info)
         if info.saved then jobstore.removeSaved(targetCid, jobName) end
     else
         if info.saved then jobstore.removeSaved(targetCid, jobName) end
-        if info.fw and not society.dropMembership(targetCid, jobName) then
+        if info.fw and not society.dropMembership(targetCid, jobName, UNEMPLOYED) then
             jobstore.addPendingFire(targetCid, jobName)
         end
         if info.src then TriggerClientEvent('sd-phone:client:services:jobsChanged', info.src, {}) end
@@ -582,7 +636,7 @@ function actions.promote(src, payload)
         if not job.set(info.src, myJob, nextGrade) then return fail('services.couldNotUpdateTheirGrade', 'Could not update their grade') end
         jobstore.addSaved(targetCid, myJob, nextGrade)
     elseif info.saved then
-        jobstore.addSaved(targetCid, myJob, nextGrade)
+        jobstore.addSaved(targetCid, myJob, nextGrade, true, info.fwGrade)
     else
         return fail('services.playerMustOnlinePromoted', 'That player must be online to be promoted')
     end
@@ -630,7 +684,7 @@ function actions.demote(src, payload)
         if not job.set(info.src, myJob, prevGrade) then return fail('services.couldNotUpdateTheirGrade', 'Could not update their grade') end
         jobstore.addSaved(targetCid, myJob, prevGrade)
     elseif info.saved then
-        jobstore.addSaved(targetCid, myJob, prevGrade)
+        jobstore.addSaved(targetCid, myJob, prevGrade, true, info.fwGrade)
     else
         return fail('services.playerMustOnlineDemoted', 'That player must be online to be demoted')
     end
@@ -676,7 +730,8 @@ function actions.jobForCallNumber(number)
 end
 
 ---Calls a company: rings every online, on-duty, call-accepting employee of the whitelisted job
----at once via the group-ring plumbing; calling your own company is refused.
+---at once via the group-ring plumbing. Calling your own company is refused only while on duty for
+---it: off duty, an officer calls the police like anyone else.
 ---@param src number
 ---@param payload { job?: string }
 ---@return table
@@ -687,7 +742,9 @@ function actions.callCompany(src, payload)
     if not entry.canCall then return fail('services.canTCallCompany', "You can't call this company") end
     local myCid = player.getIdentifier(src)
     if not myCid then return fail('services.playerNotFound', 'Player not found') end
-    if job.getName(src) == entry.job then return fail('services.canTCallCompanyWork', "You can't call the company you work for") end
+    if job.getName(src) == entry.job and staffOnDuty(src, entry.job) then
+        return fail('services.canTCallCompanyWork', "You can't call the company you work for")
+    end
     -- Hoisted out of callGroup: rejecting downstream meant a caller who is already on a call still
     -- paid the whole roster walk. Ahead of the cooldown too, so a mis-tap mid-call costs nothing.
     if calls.isBusy(src) then return fail('services.alreadyCall', 'You are already on a call') end
@@ -696,12 +753,11 @@ function actions.callCompany(src, payload)
 
     local targets   = {}
     local anyOnDuty = false
-    for cid, tsrc in pairs(player.onlineCidMap()) do
-        if tsrc ~= src and job.getName(tsrc) == entry.job then
-            local prefs   = store.getPrefs(cid, entry.job)
-            local onDuty  = job.getDuty(tsrc)
-            if onDuty == nil then onDuty = prefs.duty end
-            if onDuty then
+    for _, tsrc in ipairs(job.sourcesOf(entry.job)) do
+        local cid = tsrc ~= src and player.getIdentifier(tsrc)
+        if cid then
+            local prefs = store.getPrefs(cid, entry.job)
+            if staffOnDuty(tsrc, entry.job, prefs) then
                 anyOnDuty = true
                 if prefs.jobCalls then
                     targets[#targets + 1] = { src = tsrc, cid = cid }
@@ -859,25 +915,23 @@ function actions.markThreadRead(src, payload)
 end
 
 ---Notifies and live-refreshes every online, on-duty employee of a job about a customer message;
----the banner is opt-in (Job Messages toggle) and quiet inside the Services app.
+---the banner is opt-in (Job Messages toggle) and quiet inside the Services app. Walks the job's
+---members from the bridge's job index, never every connected player.
 ---@param jobName string
 ---@param title string
 ---@param body string
 local function notifyStaff(jobName, title, body)
-    for ecid, esrc in pairs(player.onlineCidMap()) do
-        if job.getName(esrc) == jobName then
-            local prefs  = store.getPrefs(ecid, jobName)
-            local onDuty = job.getDuty(esrc)
-            if onDuty == nil then onDuty = prefs.duty end
-            if onDuty then
-                if prefs.jobMessages then
-                    TriggerClientEvent('sd-phone:client:notify', esrc, {
-                        app = 'services', appId = 'services', title = title, body = body, time = 'now',
-                        quietInApp = true,
-                    })
-                end
-                TriggerClientEvent('sd-phone:client:services:inbox', esrc, {})
+    for _, esrc in ipairs(job.sourcesOf(jobName)) do
+        local ecid  = player.getIdentifier(esrc)
+        local prefs = ecid and store.getPrefs(ecid, jobName)
+        if prefs and staffOnDuty(esrc, jobName, prefs) then
+            if prefs.jobMessages then
+                TriggerClientEvent('sd-phone:client:notify', esrc, {
+                    app = 'services', appId = 'services', title = title, body = body, time = 'now',
+                    quietInApp = true,
+                })
             end
+            TriggerClientEvent('sd-phone:client:services:inbox', esrc, {})
         end
     end
 end
@@ -972,8 +1026,13 @@ end
 ---@type table<number, string> Cached citizenid per connected src (set on load, cleared on drop).
 local srcToCid = {}
 
----Applies phone-managed job changes from while the player was offline: consumes a pending fire,
----syncs the active job's grade to the saved grade, or seeds a missing saved entry; caches src -> cid.
+---Applies phone-managed job changes from while the player was offline: consumes a pending fire, or
+---pushes a grade a boss set from the phone (a saved entry marked pending). In every other case the
+---framework is the authority and the saved entry is seeded or refreshed from it: a grade changed
+---outside the phone (an admin command, a boss menu, another resource) must survive the relog, not
+---be reset to whatever the phone last saw. Where saved jobs exist, the list is then synced against
+---the framework (jobstore.syncHeld), so a job taken away while the player was offline is dropped
+---before they can switch back into it. Caches src -> cid.
 ---@param src number
 function actions.reconcileJobs(src)
     local cid = player.getRealIdentifier(src)
@@ -981,22 +1040,36 @@ function actions.reconcileJobs(src)
     srcToCid[src] = cid
 
     local activeJob = job.getName(src)
-    if not activeJob or activeJob == '' or BLACKLIST[activeJob] then return end
-
-    if jobstore.takePendingFire(cid, activeJob) then
-        job.set(src, UNEMPLOYED, 0)
-        return
+    if activeJob and not job.supportsMultijob() then
+        jobstore.dropPendingFiresExcept(cid, activeJob)
+        jobstore.keepOnlySaved(cid, activeJob)
     end
+    if activeJob and activeJob ~= '' and not BLACKLIST[activeJob] then
+        if jobstore.takePendingFire(cid, activeJob) then
+            if not job.set(src, UNEMPLOYED, 0) then jobstore.addPendingFire(cid, activeJob) end
+        else
+            local saved      = jobstore.getSaved(cid)[activeJob]
+            local liveGrade  = job.getGrade(src) or 0
+            local savedGrade = saved and math.floor(tonumber(saved.grade) or 0) or nil
 
-    local saved = jobstore.getSaved(cid)[activeJob]
-    if saved then
-        local savedGrade = math.floor(tonumber(saved.grade) or 0)
-        if savedGrade ~= (job.getGrade(src) or 0) then
-            job.set(src, activeJob, savedGrade)
+            if saved and saved.pending then
+                -- A pending grade decided against another grade than the one loaded now was
+                -- overtaken by a change made outside the phone; that change wins.
+                local from  = tonumber(saved.from)
+                local grade = liveGrade
+                if (from == nil or from == liveGrade)
+                    and (savedGrade == liveGrade or job.set(src, activeJob, savedGrade)) then
+                    grade = savedGrade
+                end
+                jobstore.addSaved(cid, activeJob, grade)
+            elseif savedGrade ~= liveGrade then
+                jobstore.addSaved(cid, activeJob, liveGrade)
+            end
         end
-    else
-        jobstore.addSaved(cid, activeJob, job.getGrade(src) or 0)
     end
+
+    local held = job.supportsMultijob() and job.getAll(src)
+    if held then jobstore.syncHeld(cid, held, BLACKLIST) end
 end
 
 ---Refreshes the rosters of every company a disconnecting player belonged to, using the cached

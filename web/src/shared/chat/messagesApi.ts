@@ -35,10 +35,6 @@ export function contactFromNumber(number: string): Contact {
     return { id: d, name, initials: initialsFor(name), color: colorFor(d || name), phone: d };
 }
 
-// Re-resolves a 1:1 conversation's display identity against the live contacts book, so a
-// contact rename/delete/add is reflected without a refetch. Groups keep their server-supplied
-// participants. Short numeric ids (service short codes) keep their server label, since those
-// senders are never saved contacts and carry a meaningful name (e.g. an app verification code).
 export function resolveConvParticipant(conv: Conversation, cardByNumber: Map<string, Contact>): Conversation {
     if (conv.groupName) return conv;
     const p   = conv.participants[0];
@@ -79,27 +75,19 @@ export async function loadMessages(): Promise<MessagesState> {
     return { conversations: [], contacts: [], myNumber: '', myName: '' };
 }
 
-/**
- * Last successful list result. Messages seeds its state from this so reopening the app paints
- * the thread list on frame one instead of showing an empty pane that fills in a moment later.
- */
 let listCache: MessagesState | null = null;
 
 export function getCachedMessages(): MessagesState | null { return listCache; }
 
 export function cacheMessages(state: MessagesState): void { listCache = state; }
 
-/**
- * Full history for one conversation. The list only carries each thread's last line, so this runs
- * when a thread is opened. Returns null when the fetch fails, leaving the preview in place.
- */
 export async function loadThread(id: string): Promise<Conversation | null> {
     if (!isFiveM) return CONVERSATIONS.map(cloneConv).find(c => c.id === id) ?? null;
     const res = await apiData<{ conversation: Conversation }>('sd-phone:messages:thread', { id });
     return res?.conversation ?? null;
 }
 
-export interface SendResult { data: Message | null; error?: string }
+export interface SendResult { data: Message | null; conversation?: string; error?: string }
 
 export async function sendMessageApi(input: SendInput): Promise<SendResult> {
     if (!isFiveM) {
@@ -111,8 +99,11 @@ export async function sendMessageApi(input: SendInput): Promise<SendResult> {
             audioUrl: input.audioUrl, waveform: input.waveform,
         } };
     }
-    const res = await apiCall<Message>('sd-phone:messages:send', input);
-    if (res.success && res.data) return { data: res.data };
+    const res = await apiCall<Message & { conversation?: string }>('sd-phone:messages:send', input);
+    if (res.success && res.data) {
+        const { conversation, ...data } = res.data;
+        return conversation ? { data, conversation } : { data };
+    }
     return { data: null, error: res.message };
 }
 
@@ -225,6 +216,24 @@ export function replaceMessage(list: Conversation[], conversationId: string, tem
             ? { ...c, messages: c.messages.map(m => (m.id === tempId ? real : m)) }
             : c
     ));
+}
+
+/**
+ * Re-files a thread under the number the server stored it under, merging it into a thread already
+ * listed there. A number typed the way a format displays it (a trunk 0, a +44) is filed under the
+ * stored number, which is also where the other side's replies arrive.
+ */
+export function moveConversation(list: Conversation[], fromId: string, toId: string): Conversation[] {
+    const from = list.find(c => c.id === fromId);
+    if (!from || fromId === toId) return list;
+    const rest = list.filter(c => c.id !== fromId);
+    const into = rest.find(c => c.id === toId);
+    if (into) {
+        const merged = { ...into, messages: mergeMessages(into.messages, from.messages) };
+        return [merged, ...rest.filter(c => c !== into)];
+    }
+    const participants = from.participants.map(p => (digits(p.phone ?? '') === fromId ? { ...p, phone: toId } : p));
+    return [{ ...from, id: toId, participants }, ...rest];
 }
 
 export function toggleReactionLocal(reactions: Reaction[] | undefined, emoji: string): Reaction[] {

@@ -33,16 +33,27 @@ CreateThread(function()
         return
     end
     boot.schemaReady()
+
+    -- Players already loaded when the resource (re)starts never fire the load event again.
+    for _, id in ipairs(GetPlayers()) do
+        local ok, rerr = pcall(actions.reconcileJobs, tonumber(id))
+        if not ok then print(('^1[sd-phone:services]^0 reconcile of player %s failed: %s'):format(id, tostring(rerr))) end
+    end
 end)
 
 -- Reconciles phone-managed offline job changes when a player loads in (actions.reconcileJobs).
-if framework.name == 'qb' then
+-- framework.qb covers QBox as well, which fires the same QBCore load event.
+if framework.qb then
     AddEventHandler('QBCore:Server:PlayerLoaded', function(pl)
         local src = pl and pl.PlayerData and pl.PlayerData.source
         if src then SetTimeout(1500, function() actions.reconcileJobs(src) end) end
     end)
 elseif framework.name == 'esx' then
     AddEventHandler('esx:playerLoaded', function(playerId)
+        if playerId then SetTimeout(1500, function() actions.reconcileJobs(playerId) end) end
+    end)
+elseif framework.name == 'ox' then
+    AddEventHandler('ox:playerLoaded', function(playerId)
         if playerId then SetTimeout(1500, function() actions.reconcileJobs(playerId) end) end
     end)
 elseif framework.name == 'nd' then

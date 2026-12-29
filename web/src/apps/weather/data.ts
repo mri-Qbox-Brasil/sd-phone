@@ -14,7 +14,7 @@ export type WeatherCode =
 interface WeatherSlice {
     offset: number;
     code:   WeatherCode;
-    temp:   number;
+    tempF:  number;
 }
 
 export interface DayForecast {
@@ -31,9 +31,8 @@ export interface CityForecast {
     isLive:      boolean;
     nowTimeGame?: { hour: number; minute: number };
     nowCode:     WeatherCode;
-    unit:        LiveTemperature['unit'];
-    nowTemp:     number;
-    feelsLike:   number;
+    nowTempF:    number;
+    feelsLikeF:  number;
     humidity:    number;
     windMph:     number;
     uvIndex:     number;
@@ -41,6 +40,19 @@ export interface CityForecast {
     sunsetMin:   number;
     hourly:      WeatherSlice[];
     daily:       DayForecast[];
+}
+
+export function convertTemperature(fahrenheit: number, metric: boolean): number {
+    return metric ? Math.round((fahrenheit - 32) * 5 / 9) : Math.round(fahrenheit);
+}
+
+/** The unit of the server's weather resource wins over the locale's. */
+export function usesCelsius(live: LiveTemperature | undefined, metric: boolean): boolean {
+    return live ? live.unit === 'C' : metric;
+}
+
+export function convertWindSpeed(mph: number, metric: boolean): number {
+    return metric ? Math.round(mph * 1.609344) : Math.round(mph);
 }
 
 
@@ -193,17 +205,16 @@ export function buildForecast(
         const tempBase = tempForCode(code, profile.baseTempF, profile.variance, rnd);
         const hourOfDay = (baseHour + i) % 24;
         const diurnal   = Math.sin(((hourOfDay - 6) / 24) * Math.PI * 2) * 6;
-        hourly.push({ offset: i * 60, code, temp: Math.round(tempBase + diurnal) });
+        hourly.push({ offset: i * 60, code, tempF: Math.round(tempBase + diurnal) });
     }
 
-    const todayTemps = hourly.slice(0, 24).map(h => h.temp);
+    const todayTemps = hourly.slice(0, 24).map(h => h.tempF);
     const todayHigh  = Math.max(...todayTemps);
     const todayLow   = Math.min(...todayTemps);
 
-    const unit   = live?.temperature?.unit ?? 'F';
-    const toUnit = (f: number) => (unit === 'C' ? (f - 32) * 5 / 9 : f);
-    const shift  = live?.temperature ? live.temperature.value - toUnit(nowTempF) : 0;
-    const conv   = (f: number) => Math.round(toUnit(f) + shift);
+    const real  = live?.temperature;
+    const realF = real && (real.unit === 'C' ? real.value * 9 / 5 + 32 : real.value);
+    const shift = realF === undefined ? 0 : realF - nowTempF;
 
     const dayLabels = [
         t('weather.daySun', 'Sun'), t('weather.dayMon', 'Mon'), t('weather.dayTue', 'Tue'),
@@ -213,12 +224,12 @@ export function buildForecast(
     const today = new Date().getDay();
 
     const daily: DayForecast[] = [];
-    daily.push({ label: t('weather.today', 'Today'), code: nowCode, high: conv(todayHigh), low: conv(todayLow) });
+    daily.push({ label: t('weather.today', 'Today'), code: nowCode, high: todayHigh + shift, low: todayLow + shift });
     for (let d = 1; d < 7; d++) {
         const code = profile.pool[Math.floor(rnd() * profile.pool.length)];
         const high = tempForCode(code, profile.baseTempF, profile.variance, rnd);
         const low  = high - 8 - Math.floor(rnd() * 8);
-        daily.push({ label: dayLabels[(today + d) % 7], code, high: conv(high), low: conv(low) });
+        daily.push({ label: dayLabels[(today + d) % 7], code, high: high + shift, low: low + shift });
     }
 
     return {
@@ -228,15 +239,14 @@ export function buildForecast(
         isLive:      profile.id === 'los_santos' && !!live,
         nowTimeGame: live?.time,
         nowCode,
-        unit,
-        nowTemp:     conv(nowTempF),
-        feelsLike:   conv(nowTempF + (rnd() - 0.5) * 6),
+        nowTempF:    nowTempF + shift,
+        feelsLikeF:  nowTempF + shift + (rnd() - 0.5) * 6,
         humidity:    Math.round(40 + rnd() * 50),
         windMph:     Math.round(2 + rnd() * 12),
         uvIndex:     Math.max(0, Math.round(10 - (24 - hourly.length) - rnd() * 4)),
         sunriseMin:  profile.sunrise,
         sunsetMin:   profile.sunset,
-        hourly:      hourly.map(h => ({ ...h, temp: conv(h.temp) })),
+        hourly:      hourly.map(h => ({ ...h, tempF: h.tempF + shift })),
         daily,
     };
 }

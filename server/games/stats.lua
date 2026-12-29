@@ -45,14 +45,13 @@ function stats.ensureSchema()
             PRIMARY KEY (citizenid, game)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     ]])
-    pcall(MySQL.query.await, [[
-        ALTER TABLE phone_game_stats
-            ADD COLUMN IF NOT EXISTS chips_won  BIGINT NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS chips_lost BIGINT NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS high_score BIGINT NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS plays      INT NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS last_score BIGINT NOT NULL DEFAULT 0
-    ]])
+    util.ensureColumns('phone_game_stats', {
+        chips_won  = 'chips_won BIGINT NOT NULL DEFAULT 0',
+        chips_lost = 'chips_lost BIGINT NOT NULL DEFAULT 0',
+        high_score = 'high_score BIGINT NOT NULL DEFAULT 0',
+        plays      = 'plays INT NOT NULL DEFAULT 0',
+        last_score = 'last_score BIGINT NOT NULL DEFAULT 0',
+    })
     local legacy = MySQL.single.await([[
         SELECT COUNT(*) AS n FROM information_schema.tables
         WHERE table_schema = DATABASE() AND table_name = 'phone_chess_stats'
@@ -165,10 +164,6 @@ function stats.submitScore(cid, game, score, name)
     return { best = math.max(prevHigh, score), isRecord = score > prevHigh, plays = prevPlays + 1, last = score }
 end
 
----Global leaderboards for a game: `cpu`/`online` ranked by wins, `winners`/`losers` ranked by net
----chips (won - lost). An unknown game id returns the empty shape. Read-only.
----@param game any game id (client-supplied)
----@return table boards { cpu, online, winners, losers }
 ---@type integer Seconds a computed board stays warm. The boards are cosmetic, and the callback
 ---behind them is ungated, so a short cache also bounds how often a client can force the queries.
 local BOARD_TTL = 30
@@ -195,6 +190,10 @@ local function cachedBoard(key, build)
     return data
 end
 
+---Global leaderboards for a game: `cpu`/`online` ranked by wins, `winners`/`losers` ranked by net
+---chips (won - lost). An unknown game id returns the empty shape. Read-only.
+---@param game any game id (client-supplied)
+---@return table boards { cpu, online, winners, losers }
 function stats.leaderboard(game)
     if not knownGame(game) then return { cpu = {}, online = {}, winners = {}, losers = {} } end
     return cachedBoard('lb:' .. game, function()

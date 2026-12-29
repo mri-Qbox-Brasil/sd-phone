@@ -5,6 +5,8 @@ local store = {}
 
 local config   = require 'configs.config'
 local settings = require 'server.settings.store'
+---@type table Node crypto bridge (server.crypto): CSPRNG draws.
+local crypto = require 'server.crypto'
 
 ---@type string Validated lb-phone table prefix. Falls back to the default when the configured
 ---value is not a plain identifier.
@@ -90,7 +92,7 @@ function store.waitForTables(targets, tries, delayMs)
     for _ = 1, tries do
         local allThere = true
         for _, t in ipairs(targets) do
-            local name   = type(t) == 'table' and t[1] or t
+            local name   = type(t) == 'table' and t[1] or t --[[@as string]]
             local marker = type(t) == 'table' and t[2] or nil
             if not store.tableExists(name) or (marker and not store.tableHasColumn(name, marker)) then
                 allThere = false
@@ -1073,7 +1075,7 @@ local PW_CHARS = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 local function newPassword()
     local out = {}
     for i = 1, 12 do
-        local n = math.random(1, #PW_CHARS)
+        local n = crypto.randomInt(1, #PW_CHARS)
         out[i] = PW_CHARS:sub(n, n)
     end
     return table.concat(out)

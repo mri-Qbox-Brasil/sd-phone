@@ -17,7 +17,7 @@ local aicore    = framework.aicore and require 'bridge.server.aicore' or nil
 local banking = {}
 
 -- Dedicated-path export shapes:
---   wasabi_banking : AddMoney/RemoveMoney/GetAccountBalance(identifier, amount, reason)
+--   wasabi_banking : AddMoney/RemoveMoney(accountType, accountID, amount, source), GetAccountBalance(accountID, accountType), Transaction(identifier, reason, amount, type, account)
 --   omes_banking   : AddBankMoney/RemoveBankMoney/GetBankBalance(source, amount, desc)
 --   prism_banking  : AddBankingTransaction(source, type, amount, spendType, tax, name, desc)
 --   tgg-banking    : GetPersonalAccountByPlayerId(source).balance (read only)
@@ -30,8 +30,8 @@ local KNOWN = {
 
 ---@type table<string, boolean> Resources that store the personal balance in their own tables.
 local OWN_TABLE = {
-    wasabi_banking = true, okokBanking = true, ['tgg-banking'] = true,
-    prism_banking  = true, fd_banking  = true,
+    okokBanking = true, ['tgg-banking'] = true,
+    prism_banking = true, fd_banking = true,
 }
 
 ---@type boolean, string|nil Detection-ran flag + cached provider name (nil = framework account).
@@ -78,7 +78,7 @@ function banking.getBalance(src)
     if name == 'wasabi_banking' then
         local id = player.getRealIdentifier(src)
         if id then
-            local ok, bal = pcall(function() return exports.wasabi_banking:GetAccountBalance(id) end)
+            local ok, bal = pcall(function() return exports.wasabi_banking:GetAccountBalance(id, 'bank') end)
             if ok and type(bal) == 'number' then return bal end
         end
     elseif name == 'omes_banking' then
@@ -149,7 +149,8 @@ function banking.consumeExpected(src, amount, minus)
 end
 
 ---Credit the player's bank account, falling back to the framework account when no provider path
----handles it. True when a path was taken without error.
+---handles it. True when a path was taken without error; false when the framework fallback could not
+---resolve the player or (ESX) the balance did not move.
 ---@param src number
 ---@param amount number
 ---@param reason? string
@@ -162,13 +163,20 @@ function banking.addMoney(src, amount, reason)
     local name = banking.name
     if name == 'wasabi_banking' then
         local id = player.getRealIdentifier(src)
-        if id and try(function() exports.wasabi_banking:AddMoney(id, amount, reason or 'Phone transfer') end) then return true end
+        local viaProvider = id ~= nil and try(function() return exports.wasabi_banking:AddMoney('bank', id, amount, src) end)
+        if viaProvider then
+            try(function() return exports.wasabi_banking:Transaction(id, reason or 'Phone transfer', amount, 'deposit', 'personal') end)
+            return true
+        end
     elseif name == 'omes_banking' then
         if try(function() exports['omes_banking']:AddBankMoney(src, amount, reason or 'Phone transfer') end) then return true end
     elseif name == 'prism_banking' then
         if try(function() exports['prism_banking']:AddBankingTransaction(src, 'deposit', amount, 'phone', false, reason or 'Phone transfer', reason or '') end) then return true end
     end
-    money.add(src, 'bank', amount, reason)
+    if money.add(src, 'bank', amount, reason) == false then
+        unexpect(src, amount, false)
+        return false
+    end
     return true
 end
 
@@ -191,7 +199,10 @@ function banking.removeMoney(src, amount, reason)
     local viaProvider = false
     if name == 'wasabi_banking' then
         local id = player.getRealIdentifier(src)
-        viaProvider = id ~= nil and try(function() exports.wasabi_banking:RemoveMoney(id, amount, reason or 'Phone transfer') end)
+        viaProvider = id ~= nil and try(function() return exports.wasabi_banking:RemoveMoney('bank', id, amount, src) end)
+        if viaProvider then
+            try(function() return exports.wasabi_banking:Transaction(id, reason or 'Phone transfer', amount, 'sent', 'personal') end)
+        end
     elseif name == 'omes_banking' then
         viaProvider = try(function() exports['omes_banking']:RemoveBankMoney(src, amount, reason or 'Phone transfer') end)
     elseif name == 'prism_banking' then
@@ -209,6 +220,40 @@ function banking.removeMoney(src, amount, reason)
         return false
     end
     return true
+end
+
+---ESX offline credit. The raw write races ESX's own save of a session that is loading or dropping,
+---so it runs under es_extended's WithPlayerPersistence export when that exists (it serialises with
+---session load and player saves, and hands over the live xPlayer when one is connected); without
+---it, a player found online is credited through xPlayer and only a missing one gets the raw write.
+---@param identifier string
+---@param amount number
+---@return boolean ok
+local function esxAddOffline(identifier, amount)
+    local function write(xPlayer)
+        if xPlayer then
+            local acc = xPlayer.getAccount('bank')
+            local before = acc and tonumber(acc.money)
+            if not before then return false end
+            pcall(xPlayer.addAccountMoney, 'bank', amount, 'Phone transfer')
+            local after = xPlayer.getAccount('bank')
+            return (after and tonumber(after.money) or before) > before
+        end
+        local ok, affected = pcall(function()
+            return MySQL.update.await(
+                "UPDATE users SET accounts = JSON_SET(accounts, '$.bank', JSON_EXTRACT(accounts, '$.bank') + ?) WHERE identifier = ?",
+                { amount, identifier })
+        end)
+        return ok and (tonumber(affected) or 0) > 0
+    end
+
+    local ok, res = pcall(function()
+        return exports.es_extended:WithPlayerPersistence(identifier, write)
+    end)
+    if ok then return res == true end
+    if not tostring(res):find('No such export', 1, true) then return false end
+
+    return write(framework.core.GetPlayerFromIdentifier(identifier))
 end
 
 ---Best-effort credit to an offline character's framework bank account via a parameterized DB
@@ -232,12 +277,7 @@ function banking.addOffline(citizenid, amount)
         end)
         return ok and (tonumber(affected) or 0) > 0
     elseif framework.name == 'esx' then
-        local ok, affected = pcall(function()
-            return MySQL.update.await(
-                "UPDATE users SET accounts = JSON_SET(accounts, '$.bank', JSON_EXTRACT(accounts, '$.bank') + ?) WHERE identifier = ?",
-                { amount, citizenid })
-        end)
-        return ok and (tonumber(affected) or 0) > 0
+        return esxAddOffline(citizenid, amount)
     elseif framework.name == 'ox' then
         -- ox_core keeps balances in its own `accounts` table rather than on the character row;
         -- the character's default account is the one the phone treats as their bank.

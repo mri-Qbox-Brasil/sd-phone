@@ -3,8 +3,8 @@ import {
     ChevronRight, Compass, CreditCard, Fingerprint, Gamepad2, Grid2x2, Hourglass,
     Image as ImageIcon, Key, Languages, LayoutGrid, ListTodo, Lock, Mail,
     MapPin, MessageCircle, Mic, Moon, Newspaper, PawPrint, Phone, Plane, Radar, Search,
-    Settings2, ShoppingBag, Siren, SlidersHorizontal,
-    Smartphone, Sparkles, StickyNote, Sun, User, Video, Volume2, Wifi, Zap,
+    Settings2, ShoppingBag, Siren, SlidersHorizontal, Smartphone,
+    Sparkles, StickyNote, Sun, User, Video, Volume2, Wifi, Zap,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 

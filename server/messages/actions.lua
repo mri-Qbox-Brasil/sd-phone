@@ -81,6 +81,16 @@ local SEND_WINDOW_MS, SEND_PER_WINDOW = 60000, 60
 ---an existing conversation always goes through; a heavy roleplay character sits well under this.
 local MAX_CONVERSATIONS = 300
 
+---@type integer Minimum gap between group creations, per character, and the rolling budget. Each
+---creation pushes a new thread to every member, so a scripted client could otherwise spam any list
+---of numbers with groups faster than they can leave them.
+local GROUP_GAP_MS = 5000
+local GROUP_WINDOW_MS, GROUP_PER_WINDOW = 3600000, 10
+---@type integer Minimum gap between member adds, per character, and the rolling budget. An add is
+---the same push to every member, so it gets the same treatment as a creation.
+local ADD_GAP_MS = 1000
+local ADD_WINDOW_MS, ADD_PER_WINDOW = 3600000, 60
+
 
 
 
@@ -112,6 +122,16 @@ local function resolveParticipant(numberDigits, contactRow, fallbackName)
         color    = colorFor(numberDigits ~= '' and numberDigits or name),
         phone    = numberDigits,
     }
+end
+
+---The name a group keeps for a member: the one they put on their own My Card, or '' so every
+---viewer falls back to their own saved contact or the number. Never the character name: a group
+---is joined by number, and a burner number must not unmask the character behind it.
+---@param memberCid string member's framework character id
+---@return string label '' when the member set no card name
+local function memberLabel(memberCid)
+    local card = settings.getCard(memberCid) or {}
+    return util.limitedString(card.name, 64) or ''
 end
 
 ---Build a viewer's `digits -> contact row` lookup from their saved contacts.
@@ -173,7 +193,7 @@ local function serializeMessage(row, viewerNumber, viewerCid, reactionsByMid)
         body = row.body or '',
         kind = row.kind or 'text',
         ts   = (tonumber(row.created_at) or 0) * 1000,
-        read = (tonumber(row.is_read) or 0) == 1,
+        read = util.truthy(row.is_read),
     }
     if meta.gifUrl   then msg.gifUrl   = meta.gifUrl end
     if meta.amount   then msg.amount   = meta.amount end
@@ -340,6 +360,7 @@ end
 local function previewFor(kind, body, meta)
     if kind == 'image'      then return '📷 Photo' end
     if kind == 'gif'        then return 'GIF' end
+    ---@cast meta table
     if kind == 'money'      then return ((meta.requested and '💵 Requested $%d' or '💵 $%d')):format(meta.amount or 0) end
     if kind == 'voice'      then return '🎤 Voice message' end
     if kind == 'location'   then return '📍 ' .. (body ~= '' and body or 'Location') end
@@ -405,7 +426,9 @@ function actions.list(source)
 end
 
 ---Full history for one conversation, with reactions. Fetched when the player opens a thread,
----since actions.list only carries each thread's last line. Read-only.
+---since actions.list only carries each thread's last line. Marks the thread read before loading it:
+---the app sends markRead and this fetch together, and rows read before that UPDATE lands would put
+---the unread dot back.
 ---@param source number
 ---@param payload { id: string }|nil
 ---@return table result { success, data = { conversation } }
@@ -419,6 +442,7 @@ function actions.thread(source, payload)
 
     local myNumber   = digits(settings.ensurePhoneNumber(cid) or '')
     local contactMap = contactMapFor(cid)
+    store.markThreadRead(cid, conversation)
     local rows       = store.threadMessages(cid, conversation, cfg.MessagesPerThread)
 
     return ok({ conversation = buildConversation(cid, myNumber, conversation, rows, contactMap) })
@@ -455,8 +479,12 @@ end
 ---@param ts number
 ---@param mid string shared logical message id stamped on both copies
 ---@return table
+---@return string? conversation the stored number the thread was filed under, which differs from
+---`target` when it was dialed the way a format displays it (store.resolveNumber)
 local function sendDirect(source, cid, myNumber, target, kind, body, meta, ts, mid)
     if target == '' or #target > 48 then return fail('messages.noRecipient', 'No recipient') end
+    local targetCid
+    target, targetCid = settings.resolveNumber(target)
     if target == myNumber then return fail('messages.canTMessageYourself', 'You can\'t message yourself') end
 
     -- pruneThread caps rows per thread, so a fresh destination number each time is unbounded
@@ -469,7 +497,6 @@ local function sendDirect(source, cid, myNumber, target, kind, body, meta, ts, m
     store.insertMessage(outId, mid, cid, target, myNumber, 'outgoing', kind, body, meta, true, ts)
     trimThread(cid, target)
 
-    local targetCid = settings.getCitizenByNumber(target)
     local inId, withheld, targetSrc
     if not targetCid then
         queueForNumber(target, mid, myNumber, kind, body, meta, ts)
@@ -529,7 +556,7 @@ local function sendDirect(source, cid, myNumber, target, kind, body, meta, ts, m
         timestamp       = ts,
     })
 
-    return ok(buildMessage(outId, myNumber, kind, body, meta, ts, true, myNumber))
+    return ok(buildMessage(outId, myNumber, kind, body, meta, ts, true, myNumber)), target
 end
 
 ---Delivers a rich app-generated 1:1 message on a player's behalf (internal, module-to-module
@@ -545,8 +572,7 @@ function actions.appMessage(source, targetNumber, kind, body, meta)
     if not cid then return fail('messages.playerNotFound', 'Player not found') end
 
     local myNumber = digits(settings.ensurePhoneNumber(cid) or '')
-    local target   = digits(targetNumber)
-    local res = sendDirect(source, cid, myNumber, target, kind, trim(body), meta or {}, os.time(), store.newId())
+    local res, target = sendDirect(source, cid, myNumber, digits(targetNumber), kind, trim(body), meta or {}, os.time(), store.newId())
 
     if res.success and res.data then
         local contactMap = contactMapFor(cid)
@@ -694,7 +720,8 @@ local function sendGroup(source, cid, myNumber, groupId, kind, body, meta, ts, m
     if not store.isGroupMember(groupId, cid) then return fail('messages.notConversation', 'You are not in this conversation') end
 
     local key        = 'g-' .. groupId
-    local senderName = player.getName(source)
+    local senderName = memberLabel(cid)
+    if senderName == '' then senderName = formatNumber(myNumber) end
     local members    = store.groupMembers(groupId)
     local outId
 
@@ -727,7 +754,8 @@ local function sendGroup(source, cid, myNumber, groupId, kind, body, meta, ts, m
                     pinned       = false,
                     muted        = false,
                 })
-                notify(targetSrc, group.name, senderName .. ': ' .. previewFor(kind, body, meta))
+                local saved = theirContacts[myNumber]
+                notify(targetSrc, group.name, (saved and saved.name or senderName) .. ': ' .. previewFor(kind, body, meta))
             elseif not withheld then
                 notifications.notifyCid(m.citizenid, {
                     appId = 'messages',
@@ -818,7 +846,10 @@ function actions.send(source, payload)
     if isGroup then
         return sendGroup(source, cid, myNumber, conversation:sub(3), kind, body, meta, ts, mid)
     end
-    return sendDirect(source, cid, myNumber, digits(conversation), kind, body, meta, ts, mid)
+    local typed = digits(conversation)
+    local res, filed = sendDirect(source, cid, myNumber, typed, kind, body, meta, ts, mid)
+    if res.success and res.data and filed ~= typed then res.data.conversation = filed end
+    return res
 end
 
 ---Toggles one of the caller's reactions on a message (whitelist- and ownership-checked),
@@ -861,6 +892,31 @@ function actions.react(source, payload)
     return ok({ id = id, reactions = buildReactions(rows, cid) })
 end
 
+---Resolves client-supplied numbers to the characters behind them for a group roster, skipping
+---the adder's own number, anyone already in `seenCid`, and anyone who has blocked the adder: a
+---block has to hold in a group too, or adding someone to one would reach them anyway. Scans at
+---most MAX_MEMBER_SCAN entries and fills `seenCid` as it goes.
+---@param list any[] client-supplied numbers
+---@param myNumber string adder's own number digits
+---@param seenCid table<string, boolean> characters to leave out
+---@return { cid: string, number: string }[] resolved
+local function resolveMembers(list, myNumber, seenCid)
+    local resolved = {}
+    for i = 1, math.min(#list, MAX_MEMBER_SCAN) do
+        local d = digits(list[i])
+        if d ~= '' and d ~= myNumber then
+            local mcid = settings.getCitizenByNumber(d)
+            if mcid and not seenCid[mcid] then
+                seenCid[mcid] = true
+                if myNumber == '' or not contactsStore.isBlocked(mcid, myNumber) then
+                    resolved[#resolved + 1] = { cid = mcid, number = d }
+                end
+            end
+        end
+    end
+    return resolved
+end
+
 ---Creates a group thread from a set of recipient numbers + a name, resolving numbers to
 ---citizens and capping the roster. Returns the new empty conversation; online members get it pushed.
 ---@param source number
@@ -870,6 +926,10 @@ function actions.createGroup(source, payload)
     payload = type(payload) == 'table' and payload or {}
     local cid = player.getIdentifier(source)
     if not cid then return fail('messages.playerNotFound', 'Player not found') end
+    if not util.cooldown(cid, 'messages:createGroup', GROUP_GAP_MS)
+        or not util.rateLimit(cid, 'messages:createGroup', GROUP_WINDOW_MS, GROUP_PER_WINDOW) then
+        return fail('messages.slowDown', 'Slow down')
+    end
 
     local name = trim(payload.name)
     if name == '' then return fail('messages.groupNameRequired', 'Group name required') end
@@ -878,17 +938,7 @@ function actions.createGroup(source, payload)
     local myNumber = digits(settings.ensurePhoneNumber(cid) or '')
 
     local list = type(payload.members) == 'table' and payload.members or {}
-    local resolved, seenCid = {}, { [cid] = true }
-    for i = 1, math.min(#list, MAX_MEMBER_SCAN) do
-        local d = digits(list[i])
-        if d ~= '' and d ~= myNumber then
-            local mcid = settings.getCitizenByNumber(d)
-            if mcid and not seenCid[mcid] then
-                seenCid[mcid] = true
-                resolved[#resolved + 1] = { cid = mcid, number = d }
-            end
-        end
-    end
+    local resolved = resolveMembers(list, myNumber, { [cid] = true })
 
     if #resolved == 0 then return fail('messages.addLeastOneValidMember', 'Add at least one valid member') end
     if #resolved + 1 > cfg.MaxGroupMembers then
@@ -900,14 +950,11 @@ function actions.createGroup(source, payload)
         return fail('messages.failedCreateGroup', 'Failed to create group')
     end
 
-    store.addGroupMember(groupId, cid, myNumber, player.getName(source))
-    -- One pass over the connected players, shared by both loops below.
-    local activeSrcs = player.activeCidMap()
+    store.addGroupMember(groupId, cid, myNumber, memberLabel(cid))
     for _, m in ipairs(resolved) do
-        local msrc  = activeSrcs[m.cid]
-        local mname = msrc and player.getName(msrc) or formatNumber(m.number)
-        store.addGroupMember(groupId, m.cid, m.number, mname)
+        store.addGroupMember(groupId, m.cid, m.number, memberLabel(m.cid))
     end
+    local activeSrcs = player.activeCidMap()
 
     local key = 'g-' .. groupId
 
@@ -944,6 +991,10 @@ function actions.addGroupMember(source, payload)
     if not lib.string.startsWith(key, 'g-') then return fail('messages.notGroupConversation', 'Not a group conversation') end
     local groupId = key:sub(3)
     if not store.isGroupMember(groupId, cid) then return fail('messages.notGroup', 'You are not in this group') end
+    if not util.cooldown(cid, 'messages:addGroupMember', ADD_GAP_MS)
+        or not util.rateLimit(cid, 'messages:addGroupMember', ADD_WINDOW_MS, ADD_PER_WINDOW) then
+        return fail('messages.slowDown', 'Slow down')
+    end
 
     local myNumber = digits(settings.ensurePhoneNumber(cid) or '')
 
@@ -951,30 +1002,17 @@ function actions.addGroupMember(source, payload)
     for _, m in ipairs(current) do seenCid[m.citizenid] = true end
 
     local list = type(payload.members) == 'table' and payload.members or {}
-    local resolved = {}
-    for i = 1, math.min(#list, MAX_MEMBER_SCAN) do
-        local d = digits(list[i])
-        if d ~= '' and d ~= myNumber then
-            local mcid = settings.getCitizenByNumber(d)
-            if mcid and not seenCid[mcid] then
-                seenCid[mcid] = true
-                resolved[#resolved + 1] = { cid = mcid, number = d }
-            end
-        end
-    end
+    local resolved = resolveMembers(list, myNumber, seenCid)
 
     if #resolved == 0 then return fail('messages.addLeastOneValidMember', 'Add at least one valid member') end
     if #current + #resolved > cfg.MaxGroupMembers then
         return fail('messages.groupsCappedMembers', 'Groups are capped at {n} members', { n = cfg.MaxGroupMembers })
     end
 
-    -- One pass over the connected players, shared by both loops below.
-    local activeSrcs = player.activeCidMap()
     for _, m in ipairs(resolved) do
-        local msrc  = activeSrcs[m.cid]
-        local mname = msrc and player.getName(msrc) or formatNumber(m.number)
-        store.addGroupMember(groupId, m.cid, m.number, mname)
+        store.addGroupMember(groupId, m.cid, m.number, memberLabel(m.cid))
     end
+    local activeSrcs = player.activeCidMap()
 
     local groupName = (store.getGroup(groupId) or {}).name or 'Group'
     local roster = store.groupMembers(groupId)
@@ -1146,7 +1184,7 @@ function actions.markRead(source, payload)
 
     store.markThreadRead(cid, conversation)
     pushSeen(cid, conversation)
-    badges.push(source)
+    badges.pushApp(source, 'messages')
     return ok({ conversation = conversation })
 end
 
@@ -1241,7 +1279,7 @@ function actions.deleteConversation(source, payload)
         if store.groupMemberCount(groupId) == 0 then store.deleteGroup(groupId) end
     end
 
-    badges.push(source)
+    badges.pushApp(source, 'messages')
     return ok({ conversation = conversation })
 end
 
@@ -1303,7 +1341,7 @@ function actions.deliverPending(source, cid, number)
     end
 
     if airplane or not GetPlayerName(source) then
-        badges.push(source)
+        badges.pushApp(source, 'messages')
         return
     end
 

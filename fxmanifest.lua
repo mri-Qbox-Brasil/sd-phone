@@ -4,7 +4,7 @@ lua54 'yes'
 
 name 'sd-phone'
 author 'Samuel#0008'
-version '1.0.10'
+version '1.1.6'
 description 'Full-featured in-game smartphone: 46 apps covering calls, messages, mail, social feeds, banking, stocks, marketplace, garages, housing, jobs, maps, camera, music and games, plus home screen widgets, icon themes you can design, cell tower and Wi-Fi coverage, payphones, unique phones and SIM cards, an API for third-party apps and widgets, and lb-phone compatibility'
 
 shared_scripts {
@@ -29,6 +29,7 @@ server_scripts {
     'bridge/server/init.lua',
     'mri/server/lanip.js',
     'mri/server/remote.lua',
+    'mri/server/store.lua',
     'server/main.lua',
     'server/compat/computers.lua', -- sd-computers link (optional; inert unless sd-computers calls it)
 }
@@ -41,8 +42,12 @@ files {
     'configs/*.lua',
     'client/**.lua',
     'locales/*.json',
+    'images/*.png', -- the phone items' pictures, shown by the phone store's page (client/phonestore.lua)
     'web/build/index.html',
     'web/build/uploader.html',
+    'web/dui/phone.html', -- optional prop screen DUI page (configs/phone.lua PropScreen)
+    'web/dui/sticker.html', -- photo sticker page for phone cases (client/cases.lua)
+    'web/dui/studio.html', -- screen wall of the case store's studio (client/casestore.lua)
     'web/build/sdphone-sdk.js',
     'web/build/sdphone-sdk.d.ts',
     'web/build/assets/*.js',
