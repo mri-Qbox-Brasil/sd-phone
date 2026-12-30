@@ -6457,6 +6457,9 @@
   },
   "shell": {
     "airplaneMode": "Modo Avião",
+    "appCrashBody": "Feche e abra de novo. Se continuar acontecendo, veja os detalhes no console do F8 para reportar.",
+    "appCrashClose": "Fechar",
+    "appCrashTitle": "Este aplicativo parou de funcionar",
     "brightness": "Brilho",
     "camera": "Câmera",
     "cancel": "Cancelar",
