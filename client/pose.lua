@@ -3,6 +3,8 @@ local config = require 'configs.config'
 ---@type table Scripted phone camera (client.phonecam): whether IT frames the shot decides which
 ---clip we hold, and whether we hold one at all.
 local phonecam = require 'client.phonecam'
+---@type table Restrained / incapacitated checks (bridge.client.playerstate).
+local playerstate = require 'bridge.client.playerstate'
 
 ---@type table Module table; the table returned at end of file.
 local pose = {}
@@ -126,7 +128,24 @@ end)
 function pose.shouldHold()
     if not config.Phone.HoldAnimation then return false end
     if cameraOn and not phonecam.active() then return false end
+    return pose.wanted() and not pose.incapacitated()
+end
+
+---Whether anything asks for the phone in hand: the UI, the torch or a live call.
+---@return boolean
+function pose.wanted()
     return phoneOpen or torchOn or inCall
+end
+
+---Whether the ped is in a state the hold clip must not fight: dead, or restrained / downed where
+---the server's config already takes the phone away for it (Phone.BlockWhileCuffed / Downed).
+---@return boolean
+function pose.incapacitated()
+    local ped = cache.ped
+    if ped and ped ~= 0 and IsEntityDead(ped) then return true end
+    if config.Phone.BlockWhileCuffed and playerstate.isCuffed() then return true end
+    if config.Phone.BlockWhileDowned and playerstate.isDowned() then return true end
+    return false
 end
 
 ---@type table<string, { dict: string, anim: string }> Every clip a pose.clipOverride has handed out, by
@@ -303,6 +322,14 @@ local function propTransform(wide, open, fold)
     return off, rot
 end
 
+---Reports, once per model, the fold models that were not streamed when the plain phone was held.
+---@param names string[] fold models that were tried
+local function warnMissingFold(names)
+    for i = 1, #names do warnedFold[joaat(names[i])] = true end
+    print(('^3[sd-phone]^0 fold prop %s is not streamed, so the plain phone is held instead. Update sd-phone-props to get the foldable models.')
+        :format(table.concat(names, ', ')))
+end
+
 ---Creates a colour-matched local phone prop, disables its collision, and rigidly welds it to the
 ---ped's hand bone.
 ---
@@ -320,6 +347,7 @@ end
 ---@param fold boolean|nil whether the phone is a foldable
 ---@return integer? prop the welded prop entity, or nil if no candidate model would stream
 function pose.createProp(ped, frame, wide, open, case, style, fold)
+    local missingFold = {}
     for _, candidate in ipairs(propCandidates(frame, open, cases.stem(style), style and style.look, fold)) do
         local model = joaat(candidate.name)
         if loadModel(model, 1000) then
@@ -332,12 +360,11 @@ function pose.createProp(ped, frame, wide, open, case, style, fold)
                 off.x, off.y, off.z, rot.x, rot.y, rot.z, false, false, false, false, 2, true)
             SetModelAsNoLongerNeeded(model)
             cases.dress(obj, candidate.fold and (open and 'open' or 'shut') or 'plain', case, style, candidate.look)
+            if not candidate.fold and #missingFold > 0 then warnMissingFold(missingFold) end
             return obj
         end
         if candidate.fold and unavailableModels[model] and not warnedFold[model] then
-            warnedFold[model] = true
-            print(('^3[sd-phone]^0 fold prop %s is not streamed, so the plain phone is held instead. Update sd-phone-props to get the foldable models.')
-                :format(candidate.name))
+            missingFold[#missingFold + 1] = candidate.name
         end
     end
     return nil

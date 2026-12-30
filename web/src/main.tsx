@@ -24,6 +24,10 @@ import { installPropScreenCapture } from '@/core/propScreenCapture';
 import './index.css';
 
 initTileCheck();
+window.addEventListener('unhandledrejection', e => {
+    console.warn('[sd-phone] unhandled rejection:', e.reason);
+    e.preventDefault();
+});
 installScrollGuard();
 installRemote();
 installPropScreenCapture();
